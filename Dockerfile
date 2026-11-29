@@ -42,19 +42,25 @@ RUN useradd --create-home --uid 1000 appuser \
 
 USER appuser
 COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
-COPY requirements-clone.txt setup_clone_env.sh /opt/clone-setup/
-RUN bash /opt/clone-setup/setup_clone_env.sh /opt/clone-env
-ENV VOICE_CLONE_PYTHON=/opt/clone-env/bin/python
-
-# Worker environments for models whose packages conflict with the app (see MODELS.md). Each adds
-# several GB; leave a name out of WORKER_ENVS to skip it, e.g. --build-arg WORKER_ENVS="qwen parler".
-# A skipped model then fails with a clear "points to ..., which does not exist" message.
+# The voice-clone environment and the worker environments for models whose packages conflict with
+# the app (see MODELS.md). They all use the same torch 2.8.0 / CUDA 12.8 wheels (~5 GB with the
+# NVIDIA libraries). They are built in ONE step from one shared uv cache with hardlinks, so the
+# image stores those files once instead of once per environment; the cache is deleted in the same
+# step. Separate steps would store a full copy per environment, and the much larger image ran
+# the Space builder out of memory while pushing (OOMKilled).
+# Leave a name out of WORKER_ENVS to skip it, e.g. --build-arg WORKER_ENVS="qwen parler". A skipped
+# model then fails with a clear "points to ..., which does not exist" message.
 ARG WORKER_ENVS="qwen omni parler"
-COPY requirements-qwen.txt requirements-omni.txt requirements-parler.txt setup_worker_env.sh /opt/clone-setup/
-RUN case " $WORKER_ENVS " in *" qwen "*) bash /opt/clone-setup/setup_worker_env.sh qwen /opt/qwen-env ;; esac
-RUN case " $WORKER_ENVS " in *" omni "*) bash /opt/clone-setup/setup_worker_env.sh omni /opt/omni-env ;; esac
-RUN case " $WORKER_ENVS " in *" parler "*) bash /opt/clone-setup/setup_worker_env.sh parler /opt/parler-env ;; esac
-ENV QWEN_ASR_PYTHON=/opt/qwen-env/bin/python \
+COPY requirements-clone.txt setup_clone_env.sh requirements-qwen.txt requirements-omni.txt \
+     requirements-parler.txt setup_worker_env.sh /opt/clone-setup/
+RUN export UV_CACHE_DIR=/opt/clone-setup/uv-cache UV_LINK_MODE=hardlink \
+    && bash /opt/clone-setup/setup_clone_env.sh /opt/clone-env \
+    && for name in qwen omni parler; do \
+         case " $WORKER_ENVS " in *" $name "*) bash /opt/clone-setup/setup_worker_env.sh "$name" "/opt/$name-env" ;; esac; \
+       done \
+    && rm -rf /opt/clone-setup/uv-cache
+ENV VOICE_CLONE_PYTHON=/opt/clone-env/bin/python \
+    QWEN_ASR_PYTHON=/opt/qwen-env/bin/python \
     OMNI_ASR_PYTHON=/opt/omni-env/bin/python \
     PARLER_TTS_PYTHON=/opt/parler-env/bin/python
 
