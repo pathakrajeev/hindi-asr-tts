@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Build one model_worker.py environment and print the variable to set.
+#   bash setup_worker_env.sh qwen|omni|parler [target_dir]      (default /opt/<name>-env; needs network)
+set -euo pipefail
+NAME="${1:?usage: setup_worker_env.sh qwen|omni|parler [target_dir]}"
+TARGET="${2:-/opt/${NAME}-env}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+case "$NAME" in
+  qwen)   PY=3.12; VAR=QWEN_ASR_PYTHON;   CHECK="import qwen_asr" ;;
+  omni)   PY=3.11; VAR=OMNI_ASR_PYTHON;   CHECK="from omnilingual_asr.models.inference.pipeline import ASRInferencePipeline" ;;
+  parler) PY=3.11; VAR=PARLER_TTS_PYTHON; CHECK="import parler_tts" ;;
+  *) echo "unknown worker environment: $NAME (use qwen, omni or parler)" >&2; exit 2 ;;
+esac
+command -v uv >/dev/null 2>&1 || pip install --no-cache-dir uv
+uv venv --python "$PY" "$TARGET"
+# unsafe-best-match lets the CUDA 12.8 torch index and PyPI both be used, as pip would.
+uv pip install --python "$TARGET/bin/python" --no-cache --index-strategy unsafe-best-match \
+  -r "$HERE/requirements-${NAME}.txt"
+"$TARGET/bin/python" -c "$CHECK; import soundfile, torch; print('$NAME env OK | torch', torch.__version__, '| CUDA build', torch.version.cuda)"
+echo "export $VAR=$TARGET/bin/python"

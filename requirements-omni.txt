@@ -1,0 +1,8 @@
+# Omnilingual ASR worker environment (model_worker.py, OMNI_ASR_PYTHON). Python 3.11, Linux only.
+# Resolved and checked on 2026-11-28 for linux x86_64 (uv pip compile). torch 2.8.0 / CUDA 12.8 to match the app.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.8.0
+torchaudio==2.8.0
+omnilingual-asr==0.2.0
+fairseq2==0.6
+soundfile

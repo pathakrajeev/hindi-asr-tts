@@ -23,23 +23,30 @@ and then sends it audio or text. Latency and RTF still leave out model loading, 
 models. If the variable for a worker is not set, the model runs inside the app process, which only
 works if its packages are installed there.
 
-## Setup (Linux GPU machine)
+## Docker image and Hugging Face Space
+
+The Dockerfile builds all three worker environments and sets their variables. Each environment adds
+several GB, because each has its own torch 2.8 / CUDA 12.8. To skip one, leave it out of the build
+argument:
 
 ```bash
-# Qwen3-ASR and Srota (shared environment)
-uv venv --python 3.12 /opt/qwen-env
-uv pip install --python /opt/qwen-env/bin/python -U qwen-asr soundfile
-export QWEN_ASR_PYTHON=/opt/qwen-env/bin/python
+docker build --build-arg WORKER_ENVS="qwen parler" -t hindi-asr-tts .   # no Omnilingual
+```
 
-# Omnilingual ASR (Linux only)
-uv venv --python 3.12 /opt/omni-env
-uv pip install --python /opt/omni-env/bin/python omnilingual-asr soundfile
-export OMNI_ASR_PYTHON=/opt/omni-env/bin/python
+On a Space, set `WORKER_ENVS` as a build variable in the Space settings. Set the secrets `HF_TOKEN`
+(Indic Parler-TTS and IndicF5 are gated), `INDICF5_REF_WAV` and `INDICF5_REF_TEXT`.
+IndicWhisper still needs its checkpoint folders: put them on the `/data` volume and set
+`INDICWHISPER_HI_MODEL` and `INDICWHISPER_SA_MODEL` to those folders.
 
-# Indic Parler-TTS (gated: accept the terms on Hugging Face and set HF_TOKEN)
-uv venv --python 3.11 /opt/parler-env
-uv pip install --python /opt/parler-env/bin/python git+https://github.com/huggingface/parler-tts.git soundfile
-export PARLER_TTS_PYTHON=/opt/parler-env/bin/python
+## Setup (Linux GPU machine without Docker)
+
+The pinned packages are in `requirements-qwen.txt`, `requirements-omni.txt` and
+`requirements-parler.txt` (resolved for Linux x86_64 on 2026-11-28).
+
+```bash
+bash setup_worker_env.sh qwen      # Qwen3-ASR and Srota   -> prints export QWEN_ASR_PYTHON=...
+bash setup_worker_env.sh omni      # Omnilingual ASR       -> prints export OMNI_ASR_PYTHON=...
+bash setup_worker_env.sh parler    # Indic Parler-TTS      -> prints export PARLER_TTS_PYTHON=...
 
 # IndicF5 reuses the voice-cloning environment
 bash setup_clone_env.sh /opt/clone-env
