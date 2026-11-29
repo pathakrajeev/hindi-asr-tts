@@ -1,6 +1,6 @@
 # Indic Parler-TTS worker environment (model_worker.py, PARLER_TTS_PYTHON). Python 3.11.
-# Resolved and checked on 2026-11-28 for linux x86_64 (uv pip compile). torch 2.8.0 / CUDA 12.8 to match the app.
---extra-index-url https://download.pytorch.org/whl/cu128
+# Resolved and checked on 2026-11-28 for linux x86_64 (uv pip compile). torch 2.8.0 from PyPI (CUDA 12.8 build),
+# the same wheel as the clone environment, so the Docker image stores it only once.
 torch==2.8.0
 torchaudio==2.8.0
 parler-tts @ git+https://github.com/huggingface/parler-tts.git@d108732cd57788ec86bc857d99a6cabd66663d68

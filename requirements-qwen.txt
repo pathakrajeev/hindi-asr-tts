@@ -1,6 +1,6 @@
 # Qwen3-ASR + Srota worker environment (model_worker.py, QWEN_ASR_PYTHON). Python 3.12.
-# Resolved and checked on 2026-11-28 for linux x86_64 (uv pip compile). torch 2.8.0 / CUDA 12.8 to match the app.
---extra-index-url https://download.pytorch.org/whl/cu128
+# Resolved and checked on 2026-11-28 for linux x86_64 (uv pip compile). torch 2.8.0 from PyPI (CUDA 12.8 build),
+# the same wheel as the clone environment, so the Docker image stores it only once.
 torch==2.8.0
 torchaudio==2.8.0
 qwen-asr==0.0.6

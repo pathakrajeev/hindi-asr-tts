@@ -25,9 +25,12 @@ works if its packages are installed there.
 
 ## Docker image and Hugging Face Space
 
-The Dockerfile builds all three worker environments and sets their variables. Each environment adds
-several GB, because each has its own torch 2.8 / CUDA 12.8. To skip one, leave it out of the build
-argument:
+The Dockerfile builds all three worker environments and sets their variables. They and the
+voice-clone environment use the same torch 2.8 / CUDA 12.8 wheels. They are built in one step from a
+shared uv cache with hardlinks, so the image stores torch and the NVIDIA libraries (~5 GB) once
+rather than once per environment. Each extra environment then adds about 1–2 GB of its own packages.
+Built separately, the image was large enough to run the Space builder out of memory (OOMKilled)
+while pushing. To skip an environment, leave it out of the build argument:
 
 ```bash
 docker build --build-arg WORKER_ENVS="qwen parler" -t hindi-asr-tts .   # no Omnilingual

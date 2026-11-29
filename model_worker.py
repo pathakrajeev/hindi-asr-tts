@@ -77,6 +77,22 @@ def _device(requested: str | None) -> str:
         return "cpu"
 
 
+def _bf16_supported() -> bool:
+    import torch
+
+    return torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False)
+
+
+def _half_dtype(device: str):
+    """bfloat16 on GPUs that support it (Ampere and newer, e.g. L4/A10/A100), float16 on older
+    GPUs such as the T4, float32 on CPU."""
+    import torch
+
+    if not device.startswith("cuda"):
+        return torch.float32
+    return torch.bfloat16 if _bf16_supported() else torch.float16
+
+
 def _sentence_chunks(text: str, max_chars: int) -> list[str]:
     import re
 
@@ -111,7 +127,7 @@ class _QwenASR:
         import torch
         from qwen_asr import Qwen3ASRModel
 
-        kwargs = {"dtype": torch.bfloat16 if device.startswith("cuda") else torch.float32,
+        kwargs = {"dtype": _half_dtype(device),
                   "device_map": device, "max_inference_batch_size": 4, "max_new_tokens": 448}
         if revision:
             kwargs["revision"] = revision
@@ -126,12 +142,18 @@ class _OmniASR:
     def __init__(self, device: str):
         from omnilingual_asr.models.inference.pipeline import ASRInferencePipeline
 
+        import torch
+
         kwargs = {"model_card": OMNI_ASR_MODEL_CARD}
         if device:
             kwargs["device"] = device
+        if device.startswith("cuda") and not _bf16_supported():
+            # The pipeline defaults to bfloat16, which GPUs such as the T4 lack; float32 is the
+            # numerically safe choice for an LLM decoder (float16 can overflow).
+            kwargs["dtype"] = torch.float32
         try:
             self.pipeline = ASRInferencePipeline(**kwargs)
-        except TypeError:  # older releases pick the device themselves
+        except TypeError:  # releases without the device/dtype arguments pick them themselves
             self.pipeline = ASRInferencePipeline(model_card=OMNI_ASR_MODEL_CARD)
 
     def transcribe(self, paths: list[str], language: str) -> list[str]:

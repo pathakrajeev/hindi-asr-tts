@@ -13,8 +13,8 @@ case "$NAME" in
 esac
 command -v uv >/dev/null 2>&1 || pip install --no-cache-dir uv
 uv venv --python "$PY" "$TARGET"
-# unsafe-best-match lets the CUDA 12.8 torch index and PyPI both be used, as pip would.
-uv pip install --python "$TARGET/bin/python" --no-cache --index-strategy unsafe-best-match \
-  -r "$HERE/requirements-${NAME}.txt"
+# No --no-cache: the Dockerfile shares one uv cache (UV_LINK_MODE=hardlink) across all environments,
+# so identical files such as torch and the CUDA libraries are stored once. Set UV_NO_CACHE=1 to opt out.
+uv pip install --python "$TARGET/bin/python" -r "$HERE/requirements-${NAME}.txt"
 "$TARGET/bin/python" -c "$CHECK; import soundfile, torch; print('$NAME env OK | torch', torch.__version__, '| CUDA build', torch.version.cuda)"
 echo "export $VAR=$TARGET/bin/python"

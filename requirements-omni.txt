@@ -1,8 +1,11 @@
 # Omnilingual ASR worker environment (model_worker.py, OMNI_ASR_PYTHON). Python 3.11, Linux only.
-# Resolved and checked on 2026-11-28 for linux x86_64 (uv pip compile). torch 2.8.0 / CUDA 12.8 to match the app.
---extra-index-url https://download.pytorch.org/whl/cu128
+# Resolved and checked on 2026-11-28 for linux x86_64 (uv pip compile). torch 2.8.0 from PyPI (CUDA 12.8 build),
+# the same wheel as the clone environment, so the Docker image stores it only once.
 torch==2.8.0
 torchaudio==2.8.0
 omnilingual-asr==0.2.0
 fairseq2==0.6
+# fairseq2 0.6 keeps NumPy at 1.26, and pyarrow 26 refuses to import without NumPy 2
+# ("pyarrow requires NumPy 2.0 or newer"). pyarrow 20 imports and works with NumPy 1.26.
+pyarrow==20.0.0
 soundfile

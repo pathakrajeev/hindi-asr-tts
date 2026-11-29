@@ -1,3 +1,16 @@
+---
+title: Hindi Asr Tts
+emoji: 🚀
+colorFrom: red
+colorTo: red
+sdk: docker
+app_port: 7860
+tags:
+- streamlit
+pinned: false
+short_description: hindi-asr-tts
+---
+
 # Hindi ASR → TTS Pipeline
 
 A Streamlit app for testing Hindi speech recognition (ASR) and speech synthesis (TTS), and for
@@ -23,12 +36,22 @@ It does three things:
 | ASR | Whisper Large-v3-Turbo | local, ~3.2 GB | |
 | ASR | IndicConformer 600M (CTC and RNNT) | local, ~2.5 GB | |
 | ASR | SraVaani-1.0 | local, ~2–3 GB | |
+| ASR | IndicWhisper Hindi / Sanskrit | local, ~1.5 GB each | checkpoints from AI4Bharat Vistaar; `INDICWHISPER_HI_MODEL`, `INDICWHISPER_SA_MODEL` |
+| ASR | Tara (Whisper large-v3, Hinglish) | local, ~3.5 GB | |
+| ASR | Qwen3-ASR 1.7B | worker environment, ~4 GB | `QWEN_ASR_PYTHON` |
+| ASR | Srota (Qwen3-ASR 0.6B, Hinglish) | worker environment, ~1.5 GB | `QWEN_ASR_PYTHON` |
+| ASR | Meta Omnilingual ASR (LLM 3B) | worker environment, Linux only, ~8 GB | `OMNI_ASR_PYTHON` |
 | TTS | Sarvam Bulbul v3 | API | `SARVAM_API_KEY` |
 | TTS | Maya 2 Native | local, Linux + CUDA 12.8, ~9.2 GB VRAM peak | see [MAYA_LOCAL_SETUP.md](MAYA_LOCAL_SETUP.md) |
 | TTS | Meta MMS-TTS Hindi | local, ~0.15 GB | licence CC-BY-NC 4.0 |
+| TTS | Indic Parler-TTS (also Sanskrit) | worker environment, ~3.5 GB | `PARLER_TTS_PYTHON`, `HF_TOKEN` (gated model) |
+| TTS | IndicF5 (one fixed reference voice) | clone environment, GPU | `VOICE_CLONE_PYTHON`, `HF_TOKEN`, `INDICF5_REF_WAV`, `INDICF5_REF_TEXT` |
 | Voice clone | IndicF5 (or XTTS-v2) | separate Python 3.10 environment, GPU | `VOICE_CLONE_PYTHON`, `HF_TOKEN` |
 
-Local models load only when you select them.
+Local models load only when you select them. Worker-environment models run in their own Python
+environment because their packages conflict with the app's. The Docker image builds these
+environments for you. For setup without Docker, the model IDs and the checks to make on the first
+run, see [MODELS.md](MODELS.md).
 
 ## The three modes in the app
 
