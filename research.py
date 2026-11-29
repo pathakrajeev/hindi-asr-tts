@@ -105,7 +105,7 @@ ASR_ENGINES = {
     "tara": {"label": "Tara (Whisper large-v3, Hinglish)", "memory": "~3.5 GB", "heavy": True},
     "qwen3-asr": {"label": "Qwen3-ASR 1.7B", "memory": "~4 GB", "heavy": True},
     "srota": {"label": "Srota (Qwen3-ASR 0.6B, Hinglish)", "memory": "~1.5 GB", "heavy": True},
-    "omnilingual-asr": {"label": "Meta Omnilingual ASR (LLM 3B)", "memory": "~8 GB", "heavy": True},
+    "omnilingual-asr": {"label": "Meta Omnilingual ASR (LLM 3B)", "memory": "~11 GB on T4 (float32), ~7 GB bfloat16", "heavy": True},
 }
 TTS_ENGINES = {
     "bulbul-v3": {"label": "Sarvam Bulbul v3", "memory": "API", "heavy": False},
@@ -449,13 +449,73 @@ def release_unless_needed(key: str, upcoming: list[str]) -> None:
     release(key)
 
 
+# Keys whose loader has run in this process (CTC and RNNT share one loader). Used to free GPU memory
+# before a model that would not fit is loaded; module-level so it survives Streamlit reruns, like the
+# st.cache_resource caches it mirrors.
+_LOADED: set[str] = set()
+GPU_MARGIN_GB = 1.5
+
+
+def _needed_gb(key: str) -> float:
+    """Rough VRAM need from the engine's memory label ("~3.2 GB" -> 3.2); unknown -> 4 GB."""
+    engines = ASR_ENGINES | TTS_ENGINES
+    label = str(engines.get(key, {}).get("memory", ""))
+    if "shares" in label:
+        return 0.0
+    match = re.search(r"(\d+(?:\.\d+)?)\s*GB", label)
+    return float(match.group(1)) if match else 4.0
+
+
+def _gpu_free_gb() -> float | None:
+    if not torch.cuda.is_available():
+        return None
+    try:
+        free, _ = torch.cuda.mem_get_info()
+    except RuntimeError:
+        return None
+    return free / 1024**3
+
+
+def make_room_on_gpu(key: str) -> list[str]:
+    """Before loading `key` on the GPU: if free VRAM (device-wide, so it includes worker processes)
+    is below what the model needs, release every other loaded model and worker. Returns the keys
+    released. Models are kept when they fit, so e.g. Maya can stay loaded across batch files."""
+    free = _gpu_free_gb()
+    needed = _needed_gb(key) + GPU_MARGIN_GB
+    if free is None or free >= needed:
+        return []
+    target = RELEASERS.get(key)
+    released = []
+    for other in sorted(_LOADED):
+        if RELEASERS.get(other) is not target:
+            release(other)
+            released.append(other)
+    for engine in model_worker.live_engines():
+        if engine != key:
+            model_worker.close_worker(engine)
+            released.append(engine)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    logger.info("GPU had %.1f GB free, %s needs ~%.1f GB: released %s; now %.1f GB free",
+                free, key, needed, released or "nothing", _gpu_free_gb() or 0.0)
+    return released
+
+
 def release(key: str) -> None:
     loader = RELEASERS.get(key)
     if loader is not None:
         if key == "maya2-native":
+            if key not in _LOADED:  # calling the loader would load Maya just to close it
+                loader.clear()
+                return
             loader("cuda:0").close()
         loader.clear()
+        for other, other_loader in RELEASERS.items():
+            if other_loader is loader:
+                _LOADED.discard(other)
         collected = gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()  # hand cached blocks back to the driver, so worker processes can use them
         heap = _trim_process_heap()
         logger.info(
             "Released model cache key=%s gc_objects=%d heap_trim=%s rss=%s container_memory=%s",
@@ -1078,8 +1138,15 @@ def run_research(audio, sr, reference_text, options, status) -> dict:
         loader = LOADERS.get(key)
         if loader is None:
             return 0.0, None
+        if device.startswith("cuda"):
+            released = make_room_on_gpu(key)
+            if released:
+                log.append({"Step": f"Free GPU memory for {label}", "Status": "ok", "Seconds": 0.0,
+                            "Detail": "Released " + ", ".join(released)})
         started = time.perf_counter()
         _, error = step(f"Load · {label}", loader, device)
+        if not error:
+            _LOADED.add(key)
         return time.perf_counter() - started, error
 
     asr_rows = []
@@ -1171,6 +1238,12 @@ def run_research(audio, sr, reference_text, options, status) -> dict:
     if judge and not judge_ok:
         log.append({"Step": "Loopback", "Status": "unsupported", "Seconds": 0.0,
                     "Detail": f"{ASR_ENGINES[judge]['label']} does not support {LANGUAGES.get(language, language)}."})
+    if judge_ok and any(r["status"] == "ok" for r in tts_rows):
+        # Load the judge in its own step too: this frees GPU memory first if needed and keeps
+        # model loading out of the loopback timing.
+        _, judge_error = load_model(judge, ASR_ENGINES[judge]["label"])
+        if judge_error:
+            judge_ok = False
     for row in (r for r in tts_rows if r["status"] == "ok"):
         speech = normalize_rms(_to_16k(row["audio"], row["sr"]))
         row["vad"], _ = step(f"VAD · {row['label']} output", run_vad, speech, SAMPLE_RATE)

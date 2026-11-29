@@ -393,6 +393,12 @@ def get_worker(engine: str, device: str | None = None, config: dict | None = Non
         return worker
 
 
+def live_engines() -> list[str]:
+    """Engines that currently have a loaded worker (in a subprocess or in this process)."""
+    with _WORKERS_LOCK:
+        return list(_WORKERS)
+
+
 def close_worker(engine: str) -> None:
     with _WORKERS_LOCK:
         worker = _WORKERS.pop(engine, None)

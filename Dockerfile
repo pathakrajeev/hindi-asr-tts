@@ -1,6 +1,7 @@
 FROM condaforge/miniforge3:24.11.3-0
 
 ENV PYTHONUNBUFFERED=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     USE_TF=0 \
     USE_FLAX=0 \
     TRANSFORMERS_NO_TF=1 \
@@ -30,7 +31,8 @@ COPY requirements.txt ./
 RUN /opt/app-env/bin/pip install --no-cache-dir -r requirements.txt
 
 COPY app.py research.py speech_core.py batch_research.py deepfake.py textnorm.py stats.py \
-     naturalness.py naturalness_cli.py naturalness_ui.py voice_clone.py mms_finetune.py model_worker.py ./
+     naturalness.py naturalness_cli.py naturalness_ui.py voice_clone.py mms_finetune.py model_worker.py \
+     prepare_datasets.py run_benchmark.py ./
 COPY Hindi_Dict_g2g.txt Hindi_All_Acoustic.zip Sanskrit_Dict.txt Sanskrit_Acoustic_Model.zip ./
 COPY .streamlit ./.streamlit
 

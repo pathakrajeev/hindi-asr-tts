@@ -93,3 +93,23 @@ def test_every_engine_is_wired():
         assert key in research.TTS_RUNNERS or key == "maya2-native"
     for key in model_worker.BACKENDS:
         assert key in research.LOADERS
+
+
+def test_make_room_on_gpu_frees_others_only_when_needed():
+    import research
+
+    released = []
+    with patch.object(research, "_LOADED", {"koyal", "indic-conformer-ctc", "maya2-native"}), \
+            patch.object(research, "release", lambda key: released.append(key)), \
+            patch.object(model_worker, "live_engines", lambda: ["omnilingual-asr"]), \
+            patch.object(model_worker, "close_worker", lambda engine: released.append(engine)), \
+            patch.object(research.torch.cuda, "is_available", lambda: False):
+        with patch.object(research, "_gpu_free_gb", lambda: 20.0):  # plenty free: keep everything
+            assert research.make_room_on_gpu("tara") == []
+        with patch.object(research, "_gpu_free_gb", lambda: 0.5):   # tight: free all others
+            out = research.make_room_on_gpu("indic-conformer-rnnt")
+    # RNNT shares the CTC loader, so the CTC model stays; everything else is released.
+    assert "indic-conformer-ctc" not in out
+    assert set(out) == {"koyal", "maya2-native", "omnilingual-asr"} == set(released)
+    assert research._needed_gb("indic-conformer-rnnt") == 0.0
+    assert research._needed_gb("omnilingual-asr") == 11.0
