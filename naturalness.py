@@ -379,6 +379,54 @@ def append_stimuli(corpus: Corpus, sentences: list[str]) -> pd.DataFrame:
     return updated
 
 
+class _NamedBytes:
+    """Minimal upload object accepted by import_recordings."""
+
+    def __init__(self, name: str, data: bytes):
+        self.name, self._data = name, data
+
+    def getvalue(self) -> bytes:
+        return self._data
+
+
+def import_shared_recordings(corpus: Corpus, speaker: str, recordings: list[tuple[str, bytes, str]],
+                             passage: tuple[str, bytes, str] | None = None) -> dict:
+    """Use recordings already uploaded elsewhere in the app as human stimuli.
+
+    `recordings` is (filename, audio bytes, transcript). Creates the corpus and fixed splits when none
+    exists; otherwise each transcript must match an existing stimulus. `passage` is the separate
+    cloning reference and never becomes a stimulus."""
+    speaker = _validate_id(speaker, "Speaker ID")
+    items = [(Path(name).suffix.lower(), data, " ".join(text.split())) for name, data, text in recordings]
+    if not items or any(not text for _, _, text in items):
+        raise ValueError("Every uploaded recording needs a matching non-empty transcript.")
+    keys = [mfa_text(text) for _, _, text in items]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Two recordings have the same transcript; each stimulus sentence must be unique.")
+    if corpus.stimuli_csv.is_file():
+        by_text = {mfa_text(text): sid for sid, text in corpus.text_of().items()}
+        if speaker not in corpus.speakers():
+            raise ValueError(f"Speaker {speaker!r} is not in this corpus ({', '.join(corpus.speakers())}).")
+        unknown = [text for (_, _, text), key in zip(items, keys) if key not in by_text]
+        if unknown:
+            raise ValueError(f"{len(unknown)} transcript(s) do not match any corpus stimulus, e.g. {unknown[0]!r}.")
+        ids = [by_text[key] for key in keys]
+    else:
+        if len(items) < 3:
+            raise ValueError("At least three recordings with transcripts are needed to create train/dev/test splits.")
+        init_corpus(corpus.root, [text for _, _, text in items], [speaker])
+        make_splits(corpus)
+        by_text = {mfa_text(text): sid for sid, text in corpus.text_of().items()}
+        ids = [by_text[key] for key in keys]
+    uploads = [_NamedBytes(f"{speaker}__{sid}{suffix}", data) for sid, (suffix, data, _) in zip(ids, items)]
+    transcripts = []
+    if passage is not None:
+        name, data, text = passage
+        uploads.append(_NamedBytes(f"{speaker}__passage{Path(name).suffix.lower()}", data))
+        transcripts.append(_NamedBytes(f"{speaker}__passage.txt", text.encode("utf-8")))
+    return import_recordings(corpus, uploads, transcripts)
+
+
 def import_recordings(corpus: Corpus, audio_uploads, transcript_uploads=()) -> dict[str, int]:
     """Import `speaker__sentence_id.wav` and separate `speaker__passage.wav/.txt` files."""
     if not corpus.stimuli_csv.is_file():
@@ -488,10 +536,33 @@ def import_recordings(corpus: Corpus, audio_uploads, transcript_uploads=()) -> d
     }
 
 
+def has_analysis_artifacts(corpus: Corpus) -> bool:
+    """True once any generated audio, alignment, model, evaluation or duration table exists.
+    Splits must not be (re)drawn after that point, or test sentences could leak into training."""
+    def has_rows(path: Path) -> bool:  # a header-only table (e.g. from an empty run) is not analysis
+        if not path.is_file():
+            return False
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            return sum(1 for line in handle if line.strip()) > 1
+
+    if has_rows(corpus.durations_csv) or has_rows(corpus.pairs_csv):
+        return True
+    return any(
+        folder.is_dir() and any(path.is_file() for path in folder.rglob("*"))
+        for folder in (corpus.root / name for name in ("generated", "alignments", "models", "eval"))
+    )
+
+
 def make_splits(corpus: Corpus, train: float = 0.70, dev: float = 0.15, seed: int = 13,
                 test_speakers: list[str] | None = None, force: bool = False) -> pd.DataFrame:
     if corpus.splits_csv.exists() and not force:
         raise FileExistsError("splits.csv already exists. Splits must stay fixed; pass force only before any analysis.")
+    if has_analysis_artifacts(corpus):
+        raise ValueError(
+            "This corpus already has generated audio, alignments, models or evaluation files, so new splits "
+            "could leak test sentences into training. Restore the original splits.csv from backup, or start "
+            "a new corpus."
+        )
     ids = corpus.stimuli().sentence_id.tolist()
     if len(ids) < 3:
         raise ValueError("At least three unique stimuli are required to create non-empty train, dev, and test splits.")

@@ -4,6 +4,7 @@ import hashlib
 import html
 import io
 import logging
+import os
 import re
 import shutil
 import sys
@@ -25,6 +26,7 @@ import soundfile as sf
 import streamlit as st
 import torch
 
+import model_worker
 from speech_core import (
     LANGUAGES,
     PRIMARY_LABEL,
@@ -77,9 +79,18 @@ SRAVAANI_MODEL_ID = "ARTPARK-IISc/SraVaani-1.0"
 SRAVAANI_MODEL_REVISION = "f5dd5358325a5208775b91dad98918e079ea2b27"
 MMS_MODEL_ID = "facebook/mms-tts-hin"
 MMS_REVISION = "1d83b223ec78e30b944f7d96bd117eb3d7023303"
+# Tara (Trelis): Hindi + Hinglish fine-tune of Whisper large-v3; loads like any Whisper checkpoint.
+TARA_MODEL_ID = os.getenv("TARA_MODEL_ID", "Trelis/tara")
+TARA_REVISION = os.getenv("TARA_REVISION") or None  # TODO pin before reported runs
+# IndicWhisper (AI4Bharat, Vistaar) has no official Hugging Face repo: download the Hindi and
+# Sanskrit checkpoints from github.com/AI4Bharat/vistaar, unzip them, and point these variables at
+# the Hugging Face-format folders (or at a Hub mirror you have checked).
+INDICWHISPER_HI_MODEL = os.getenv("INDICWHISPER_HI_MODEL", "")
+INDICWHISPER_SA_MODEL = os.getenv("INDICWHISPER_SA_MODEL", "")
 FEMALE_VOICE_F0_THRESHOLD_HZ = 165.0
 
-PALETTE = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+PALETTE = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948",
+           "#0f8fa3", "#a15c00", "#8c3fa8", "#5a7d1a", "#c2185b", "#37474f"]
 REFERENCE_COLOR = "#52514e"
 
 ASR_ENGINES = {
@@ -89,11 +100,19 @@ ASR_ENGINES = {
     "indic-conformer-ctc": {"label": "IndicConformer 600M (CTC)", "memory": "~2.5 GB", "heavy": True},
     "indic-conformer-rnnt": {"label": "IndicConformer 600M (RNNT)", "memory": "shares CTC model", "heavy": True},
     "sravaani": {"label": "SraVaani-1.0", "memory": "~2–3 GB", "heavy": True},
+    "indicwhisper-hi": {"label": "IndicWhisper Hindi", "memory": "~1.5 GB", "heavy": True},
+    "indicwhisper-sa": {"label": "IndicWhisper Sanskrit", "memory": "~1.5 GB", "heavy": True},
+    "tara": {"label": "Tara (Whisper large-v3, Hinglish)", "memory": "~3.5 GB", "heavy": True},
+    "qwen3-asr": {"label": "Qwen3-ASR 1.7B", "memory": "~4 GB", "heavy": True},
+    "srota": {"label": "Srota (Qwen3-ASR 0.6B, Hinglish)", "memory": "~1.5 GB", "heavy": True},
+    "omnilingual-asr": {"label": "Meta Omnilingual ASR (LLM 3B)", "memory": "~8 GB", "heavy": True},
 }
 TTS_ENGINES = {
     "bulbul-v3": {"label": "Sarvam Bulbul v3", "memory": "API", "heavy": False},
     "maya2-native": {"label": "Maya 2 Native (local GPU)", "memory": "~9.2 GB VRAM peak", "heavy": True},
     "mms-tts-hin": {"label": "Meta MMS-TTS Hindi", "memory": "~0.15 GB", "heavy": False},
+    "indic-parler-tts": {"label": "Indic Parler-TTS (AI4Bharat)", "memory": "~3.5 GB", "heavy": True},
+    "indicf5-tts": {"label": "IndicF5 (fixed reference voice)", "memory": "~2 GB", "heavy": True},
 }
 MAYA_FEMALE_VOICES = [
     "Ahana", "Vaidehi", "Malini", "Charvi", "Jahnavi",
@@ -124,6 +143,24 @@ _SUPPORT = {
     "mms-tts-hin": {"hi": (True, ""),
                     "hi-en": (True, "Latin-script words may be mispronounced (model limitation)."),
                     "sa": (False, "No validated Sanskrit MMS checkpoint configured.")},
+    "indicwhisper-hi": {"hi": (True, ""), "hi-en": (True, "Hindi checkpoint on code-mixed speech."),
+                        "sa": (False, "Use the IndicWhisper Sanskrit checkpoint for Sanskrit.")},
+    "indicwhisper-sa": {"hi": (False, "Sanskrit checkpoint; use IndicWhisper Hindi."),
+                        "hi-en": (False, "Sanskrit checkpoint; use IndicWhisper Hindi."),
+                        "sa": (True, "")},
+    "tara": {"hi": (True, ""), "hi-en": (True, "Decoder language not forced for code-mixed speech."),
+             "sa": (False, "Tara is a Hindi/Hinglish model.")},
+    "qwen3-asr": {"hi": (True, ""), "hi-en": (True, "Automatic language detection for code-mixed speech."),
+                  "sa": (False, "Sanskrit is not among Qwen3-ASR's supported languages.")},
+    "srota": {"hi": (True, "Hinglish fine-tune: English words are kept in Latin script."), "hi-en": (True, ""),
+              "sa": (False, "Srota is a Hinglish model.")},
+    "omnilingual-asr": {"hi": (True, ""), "hi-en": (True, "Hindi language code (hin_Deva) on code-mixed speech."),
+                        "sa": (True, "Sanskrit language code san_Deva.")},
+    "indic-parler-tts": {"hi": (True, ""), "hi-en": (True, "Hindi speaker on code-mixed text."),
+                         "sa": (True, "Sanskrit is an officially supported language.")},
+    "indicf5-tts": {"hi": (True, ""),
+                    "hi-en": (True, "Latin-script words may be mispronounced; review code-mixed output."),
+                    "sa": (False, "Sanskrit is not among IndicF5's supported languages.")},
 }
 
 
@@ -313,6 +350,71 @@ def load_maya(device: str = "cpu"):
     return Maya3TTS.from_pretrained("maya-research/maya2-native", max_seats=1)
 
 
+def _load_whisper_checkpoint(model_id: str, revision: str | None, device: str):
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    if not model_id:
+        raise RuntimeError("Checkpoint not configured.")
+    kwargs = {"revision": revision} if revision else {}
+    token = secret("HF_TOKEN") or None
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(
+        model_id,
+        torch_dtype=torch.float16 if device.startswith("cuda") else torch.float32,
+        low_cpu_mem_usage=True,
+        token=token,
+        **kwargs,
+    ).to(device).eval()
+    return model, AutoProcessor.from_pretrained(model_id, token=token, **kwargs)
+
+
+@st.cache_resource(show_spinner=False)
+def load_tara(device: str = "cpu"):
+    return _load_whisper_checkpoint(TARA_MODEL_ID, TARA_REVISION, device)
+
+
+def _indicwhisper_path(variable: str, value: str) -> str:
+    if not value:
+        raise RuntimeError(
+            f"IndicWhisper is not configured: download the checkpoint from github.com/AI4Bharat/vistaar, "
+            f"unzip it and set {variable} to the folder (see MODELS.md)."
+        )
+    return value
+
+
+@st.cache_resource(show_spinner=False)
+def load_indicwhisper_hi(device: str = "cpu"):
+    return _load_whisper_checkpoint(_indicwhisper_path("INDICWHISPER_HI_MODEL", INDICWHISPER_HI_MODEL), None, device)
+
+
+@st.cache_resource(show_spinner=False)
+def load_indicwhisper_sa(device: str = "cpu"):
+    return _load_whisper_checkpoint(_indicwhisper_path("INDICWHISPER_SA_MODEL", INDICWHISPER_SA_MODEL), None, device)
+
+
+def _worker_config(engine: str) -> dict:
+    if engine == "indicf5-tts":
+        return {"ref_wav": secret("INDICF5_REF_WAV") or "", "ref_text": secret("INDICF5_REF_TEXT") or ""}
+    return {}
+
+
+def _worker_loader(engine: str):
+    """Loader for a model_worker backend: starts the worker and loads the model, so the timed
+    load step covers it. clear() stops the worker (used by release())."""
+    def load(device: str = "cpu"):
+        return model_worker.get_worker(engine, device, _worker_config(engine))
+
+    load.clear = lambda: model_worker.close_worker(engine)
+    load.__name__ = f"load_{engine.replace('-', '_')}"
+    return load
+
+
+load_qwen3_asr = _worker_loader("qwen3-asr")
+load_srota = _worker_loader("srota")
+load_omnilingual_asr = _worker_loader("omnilingual-asr")
+load_indic_parler_tts = _worker_loader("indic-parler-tts")
+load_indicf5_tts = _worker_loader("indicf5-tts")
+
+
 @st.cache_resource(show_spinner=False)
 def load_utmos(device: str = "cpu"):
     return torch.hub.load("tarepan/SpeechMOS:v1.2.0", "utmos22_strong", trust_repo=True).to(device).eval()
@@ -326,6 +428,14 @@ RELEASERS = {
     "sravaani": load_sravaani,
     "mms-tts-hin": load_mms,
     "maya2-native": load_maya,
+    "indicwhisper-hi": load_indicwhisper_hi,
+    "indicwhisper-sa": load_indicwhisper_sa,
+    "tara": load_tara,
+    "qwen3-asr": load_qwen3_asr,
+    "srota": load_srota,
+    "omnilingual-asr": load_omnilingual_asr,
+    "indic-parler-tts": load_indic_parler_tts,
+    "indicf5-tts": load_indicf5_tts,
 }
 # Loaders are called in their own timed step, so latency and RTF measure inference only.
 LOADERS = RELEASERS
@@ -576,6 +686,57 @@ def asr_sravaani(y, sr, windows, options):
             Path(path).unlink(missing_ok=True)
 
 
+def _whisper_generate(model, processor, segments, sr, device, language):
+    generate_args = {"task": "transcribe", "max_new_tokens": 384}
+    if language:
+        generate_args["language"] = language
+    texts = []
+    for segment in segments:
+        features = processor(segment, sampling_rate=sr, return_tensors="pt").input_features.to(
+            device=device, dtype=model.dtype
+        )
+        with torch.inference_mode():
+            try:
+                tokens = model.generate(features, **generate_args)
+            except ValueError:
+                # Fine-tuned checkpoints may lack the multilingual language-token map.
+                if "language" not in generate_args:
+                    raise
+                generate_args.pop("language")
+                tokens = model.generate(features, **generate_args)
+        texts.append(processor.batch_decode(tokens, skip_special_tokens=True)[0].strip())
+    return " ".join(texts)
+
+
+def _asr_whisper_checkpoint(loader, sanskrit: bool = False):
+    def run(y, sr, windows, options):
+        device = str(_inference_device(options.get("use_gpu", True)))
+        model, processor = loader(device)
+        language = options.get("language", "hi")
+        forced = "sa" if sanskrit else ("hi" if language == "hi" else None)
+        return _whisper_generate(model, processor, _segments(y, windows), sr, device, forced)
+
+    return run
+
+
+def _asr_worker(engine: str):
+    def run(y, sr, windows, options):
+        device = str(_inference_device(options.get("use_gpu", True)))
+        paths = []
+        try:
+            for segment in _segments(y, windows):
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as file:
+                    paths.append(file.name)
+                sf.write(paths[-1], segment, sr, subtype="PCM_16")
+            texts = model_worker.transcribe(engine, paths, options.get("language", "hi"), device)
+            return " ".join(t for t in texts if t).strip()
+        finally:
+            for path in paths:
+                Path(path).unlink(missing_ok=True)
+
+    return run
+
+
 ASR_RUNNERS = {
     "koyal": asr_koyal,
     "sarvam-saaras-v3": asr_sarvam,
@@ -583,6 +744,12 @@ ASR_RUNNERS = {
     "indic-conformer-ctc": _asr_indic_conformer("ctc"),
     "indic-conformer-rnnt": _asr_indic_conformer("rnnt"),
     "sravaani": asr_sravaani,
+    "indicwhisper-hi": _asr_whisper_checkpoint(load_indicwhisper_hi),
+    "indicwhisper-sa": _asr_whisper_checkpoint(load_indicwhisper_sa, sanskrit=True),
+    "tara": _asr_whisper_checkpoint(load_tara),
+    "qwen3-asr": _asr_worker("qwen3-asr"),
+    "srota": _asr_worker("srota"),
+    "omnilingual-asr": _asr_worker("omnilingual-asr"),
 }
 
 
@@ -668,7 +835,20 @@ def tts_mms(text, language="hi", device="cpu"):
     return np.concatenate(parts[:-1]).astype(np.float32), sr, time.perf_counter() - started
 
 
-TTS_RUNNERS = {"bulbul-v3": tts_bulbul, "mms-tts-hin": tts_mms}
+def _tts_worker(engine: str):
+    """Worker-backed TTS. Returns the worker's own inference time, excluding IPC and model load."""
+    def run(text, language="hi", device="cpu", options=None):
+        options = options or {}
+        return model_worker.synthesize(engine, text, language, device,
+                                       {"parler_speaker": options.get("parler_speaker")})
+
+    return run
+
+
+TTS_RUNNERS = {"bulbul-v3": tts_bulbul, "mms-tts-hin": tts_mms,
+               "indic-parler-tts": _tts_worker("indic-parler-tts"),
+               "indicf5-tts": _tts_worker("indicf5-tts")}
+WORKER_TTS = {"indic-parler-tts", "indicf5-tts"}
 
 
 def predicted_utmos(audio: np.ndarray, sr: int, device: str = "cpu") -> float:
@@ -964,12 +1144,16 @@ def run_research(audio, sr, reference_text, options, status) -> dict:
                 )
             elif key == "mms-tts-hin":
                 result, error = step(f"TTS · {label}", TTS_RUNNERS[key], tts_text, language, device)
+            elif key in WORKER_TTS:
+                result, error = step(f"TTS · {label}", TTS_RUNNERS[key], tts_text, language, device, options)
             else:
                 result, error = step(f"TTS · {label}", TTS_RUNNERS[key], tts_text, language)
         row = {"key": key, "label": label, "note": note, "load_seconds": load_seconds,
                "status": "failed" if error else "ok", "error": error}
         if key == "maya2-native":
             row["voice"] = options.get("maya_voice", "Ahana")
+        elif key == "indic-parler-tts":
+            row["voice"] = options.get("parler_speaker") or model_worker.PARLER_DEFAULT_SPEAKER.get(language, "Divya")
         if result:
             out, out_sr, elapsed = result
             out_duration = len(out) / out_sr
@@ -1490,6 +1674,14 @@ def render_research_tab():
             )
         else:
             maya_voice = "Ahana"
+        parler_speaker = None
+        if "indic-parler-tts" in tts:
+            speakers = model_worker.PARLER_SPEAKERS.get(language, ["Divya"])
+            parler_speaker = st.selectbox("Indic Parler-TTS speaker", speakers, key=f"research_parler_{language}",
+                                          help="Named speakers from the Indic Parler-TTS model card.")
+        if "indicf5-tts" in tts and missing_secrets(["INDICF5_REF_WAV", "INDICF5_REF_TEXT"]):
+            st.warning("IndicF5 needs a fixed reference voice: set INDICF5_REF_WAV (6–12 s WAV) and "
+                       "INDICF5_REF_TEXT (its exact transcript).")
         columns = st.columns(2)
         tts_source = columns[0].selectbox(
             "Text for TTS", ["reference", "custom", *asr],
@@ -1513,8 +1705,8 @@ def render_research_tab():
         utmos = columns[2].toggle("UTMOS score", value=True, key="research_utmos", help="Downloads the SpeechMOS UTMOS22 model on first use.")
         release_models = columns[3].toggle("Free models after use", value=True, key="research_release",
                                            help="Unloads local models after each ASR/TTS step to reduce peak memory. A selected loopback judge may be loaded again later. Loading time is reported separately from inference.")
-        deepfake_check = columns[4].toggle("Synthetic-speech check", value=False, key="research_deepfake",
-                                           help="Scores the input and every TTS output with the zero-shot Indic detector, plus your own trained detector if one is loaded in Batch Research → Synthetic speech stage.")
+        deepfake_check = columns[4].toggle("Deepfake score", value=False, key="research_deepfake",
+                                           help="Scores the input and every TTS output with the zero-shot Indic synthetic-speech detector.")
         use_gpu = columns[5].toggle(
             "Use GPU for local models",
             value=gpu_available,
@@ -1547,7 +1739,8 @@ def render_research_tab():
         unsupported += [TTS_ENGINES[k]["label"] for k in tts if not engine_support(k, language)[0]]
         if unsupported:
             st.info(f"Not run for {LANGUAGES[language]}: {', '.join(unsupported)}.")
-        needs_hf = {"koyal", "indic-conformer-ctc", "indic-conformer-rnnt", "sravaani"}
+        needs_hf = {"koyal", "indic-conformer-ctc", "indic-conformer-rnnt", "sravaani",
+                    "indic-parler-tts", "indicf5-tts"}
         needs_sarvam = {"sarvam-saaras-v3", "bulbul-v3"}
         missing = []
         if needs_hf & set(asr + tts) and missing_secrets(["HF_TOKEN"]):
@@ -1572,7 +1765,7 @@ def render_research_tab():
         st.warning("Add the golden-reference transcript to enable scoring.")
 
     options = {"asr": asr, "tts": tts, "tts_source": tts_source, "custom_tts_text": custom_tts_text,
-               "maya_voice": maya_voice, "judge": judge, "sarvam_mode": sarvam_mode,
+               "maya_voice": maya_voice, "parler_speaker": parler_speaker, "judge": judge, "sarvam_mode": sarvam_mode,
                "denoise": denoise, "utmos": utmos, "release": release_models, "language": language,
                "deepfake": deepfake_check, "use_gpu": use_gpu}
     # Results belong to one exact combination of audio, reference and settings. Any change
@@ -1615,7 +1808,7 @@ def render_research_tab():
 def render_result_tabs(result, log_tab=True):
     names = ["Audio preprocessing", "ASR comparison", "TTS comparison", "Prosody & voice"]
     if result.get("synthetic") is not None:
-        names.append("Synthetic speech")
+        names.append("Deepfake score")
     if log_tab:
         names.append("Run log")
     sections = dict(zip(names, st.tabs(names)))
@@ -1627,8 +1820,8 @@ def render_result_tabs(result, log_tab=True):
         render_tts(result)
     with sections["Prosody & voice"]:
         render_prosody(result)
-    if "Synthetic speech" in sections:
-        with sections["Synthetic speech"]:
+    if "Deepfake score" in sections:
+        with sections["Deepfake score"]:
             render_synthetic(result)
     if log_tab:
         with sections["Run log"]:

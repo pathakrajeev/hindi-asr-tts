@@ -28,8 +28,7 @@ st.set_page_config(page_title="Hindi ASR → TTS Pipeline", page_icon="🗣️",
 import hashlib  # noqa: E402
 
 from research import render_research_tab  # noqa: E402
-from batch_research import render_batch_tab  # noqa: E402
-from deepfake import render_synthetic_mode  # noqa: E402
+from batch_research import render_batch_tab, render_project_inputs  # noqa: E402
 from naturalness_ui import render_naturalness_mode  # noqa: E402
 from speech_core import (
     EmptyTranscriptError,
@@ -380,15 +379,14 @@ def render_mode_overview(mode: str) -> None:
             """)
         elif mode == "Batch Research":
             st.markdown("""
-            **One batch workflow, three stages** (switch with the selector below)
-            1. *Batch run*: multi-file ASR/TTS comparison with corpus WER/CER and 95% confidence intervals.
-            2. *Synthetic speech detection*: add the last batch run (inputs = real, TTS outputs = synthetic),
-               train a WavLM + logistic-regression detector, and test it on unseen speakers and TTS engines.
-               Scores are research evidence, not proof that a recording is genuine or fake.
-            3. *Naturalness* (protocol in NATURALNESS.md): fixed train/dev/test split by sentence; MFA word
-               alignment of human and machine speech; human − machine duration diff drives a duration
-               correction or MMS duration-predictor fine-tune chosen on dev; held-out test evaluation and
-               a blind listening test, where 50% correct means indistinguishable.
+            **Batch Research in five steps**
+            1. *Upload*: test recordings + transcripts, and a separate read-aloud passage for cloning.
+            2. *Benchmark*: ASR WER/CER with 95% ranges, TTS scores, and a deepfake score per clip.
+            3. *MFA durations*: word-by-word durations for human and machine speech; diff = human − machine.
+            4. *Fine-tune and clone*: the diff trains the MMS duration predictor (train split, chosen on dev);
+               voice cloning uses only the passage.
+            5. *Evaluate*: held-out test split only: timing error, speaker similarity, deepfake score,
+               and a blind listening test (50% correct = indistinguishable).
             """)
         elif mode == "Research":
             st.markdown("""
@@ -420,12 +418,6 @@ mode = st.radio(
 )
 render_mode_overview(mode)
 
-BATCH_STAGES = {
-    "batch": "1 · Batch run",
-    "synthetic": "2 · Synthetic speech detection",
-    "naturalness": "3 · Naturalness",
-}
-
 # Live always uses Koyal (gated, HF_TOKEN) and Bulbul (SARVAM_API_KEY). The other modes warn
 # about missing secrets only for the models actually selected.
 if mode == "Live":
@@ -439,13 +431,10 @@ if mode == "Live":
 elif mode == "Research":
     render_research_tab()
 else:
-    stage = st.segmented_control(
-        "Batch research stage", list(BATCH_STAGES), format_func=BATCH_STAGES.get,
-        default="batch", key="batch_stage", label_visibility="collapsed",
-    ) or "batch"
-    if stage == "batch":
-        render_batch_tab()
-    elif stage == "synthetic":
-        render_synthetic_mode()
-    else:
-        render_naturalness_mode()
+    st.markdown("### 1 · Upload")
+    shared = render_project_inputs()
+    st.markdown("### 2 · Benchmark ASR / TTS and deepfake score")
+    if st.toggle("Show the benchmark", value=True, key="batch_show_benchmark",
+                 help="Turn off to go straight to the timing steps below."):
+        render_batch_tab(shared[0], shared[1])
+    render_naturalness_mode(shared)

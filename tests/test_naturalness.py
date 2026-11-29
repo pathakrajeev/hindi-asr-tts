@@ -217,13 +217,45 @@ def test_empty_pipeline_and_force_protection(tmp_path=None):
 def test_missing_split_recovery_guard(tmp_path=None):
     tmp = Path(tmp_path or tempfile.mkdtemp())
     corpus = nat.init_corpus(tmp / "corpus", ["आज है।", "कल है।", "अब है।"], ["S01"])
-    assert not naturalness_ui._has_analysis_artifacts(corpus)
+    assert not nat.has_analysis_artifacts(corpus)
     nat.make_splits(corpus)
     corpus.splits_csv.unlink()
     generated = corpus.generated_path("mms-tts-hin", "S01", "sent_001")
     generated.parent.mkdir(parents=True, exist_ok=True)
     generated.write_bytes(b"already analyzed")
-    assert naturalness_ui._has_analysis_artifacts(corpus)
+    assert nat.has_analysis_artifacts(corpus)
+    for force in (False, True):
+        try:
+            nat.make_splits(corpus, force=force)
+        except ValueError as exc:
+            assert "leak test sentences" in str(exc)
+        else:
+            raise AssertionError("splits must not be redrawn once analysis files exist")
+
+
+def test_shared_upload_creates_corpus_and_cloning_passage(tmp_path=None):
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+
+    def wav(freq):
+        buffer = io.BytesIO()
+        t = np.arange(16000) / 16000
+        sf.write(buffer, (0.3 * np.sin(2 * np.pi * freq * t)).astype("float32"), 16000, format="WAV")
+        return buffer.getvalue()
+
+    recordings = [(f"clip{i}.wav", wav(200 + 50 * i), f"वाक्य संख्या {i} है।") for i in range(4)]
+    corpus = nat.Corpus(tmp / "shared")
+    counts = nat.import_shared_recordings(corpus, "S01", recordings, ("passage.wav", wav(300), "यह अनुच्छेद है।"))
+    assert counts["stimuli"] == 4 and counts["passages"] == 1
+    assert corpus.splits_csv.is_file()
+    assert all(corpus.audio(nat.HUMAN, "S01", sid) is not None for sid in corpus.stimuli().sentence_id)
+    assert nat.mfa_text("यह अनुच्छेद है।") not in {nat.mfa_text(t) for t in corpus.stimuli().text}
+
+    try:
+        nat.import_shared_recordings(nat.Corpus(tmp / "few"), "S01", recordings[:2])
+    except ValueError as exc:
+        assert "At least three" in str(exc)
+    else:
+        raise AssertionError("fewer than three recordings must not create a corpus")
 
 
 def test_append_stimuli_before_splits(tmp_path=None):
@@ -305,7 +337,7 @@ def test_mms_duration_finetuning(tmp_path=None):
     splits.to_csv(corpus.splits_csv, index=False)
     rows = []
     for row in corpus.stimuli().itertuples():
-        for word_idx, word in enumerate(nat.tokens_with_punct(row.text)):
+        for word_idx, word in enumerate(nat.unit_tokens(row.text)):
             machine_duration = 0.10 + word_idx * 0.01
             human_duration = machine_duration + 0.04
             rows.append({
@@ -314,7 +346,7 @@ def test_mms_duration_finetuning(tmp_path=None):
                 "sentence_id": row.sentence_id,
                 "word_idx": word_idx,
                 "split": splits.set_index("sentence_id").loc[row.sentence_id, "split"],
-                "n_words": len(nat.tokens_with_punct(row.text)),
+                "n_words": len(nat.unit_tokens(row.text)),
                 "punct_after": word[1],
                 "word": word[0],
                 "start_s_h": 0.0,
@@ -510,6 +542,7 @@ if __name__ == "__main__":
     test_empty_pipeline_and_force_protection()
     test_missing_split_recovery_guard()
     test_append_stimuli_before_splits()
+    test_shared_upload_creates_corpus_and_cloning_passage()
     test_voice_clone_worker_failures_and_model_revision()
     test_mms_duration_finetuning()
     test_recording_import_and_clone_consent()

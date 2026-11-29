@@ -192,9 +192,11 @@ def guess_language(text: str) -> tuple[str, str]:
         return heuristic_language, heuristic_evidence
     try:
         model = _load_indiclid_native()
-        labels, scores = model.predict(" ".join(deva), k=1)
-        label = labels[0].removeprefix("__label__")
-        confidence = float(scores[0])
+        # fasttext's Python predict() uses np.array(copy=False), which NumPy 2 rejects; the
+        # underlying predictor returns the same (probability, label) pairs without it.
+        probability, raw_label = model.f.predict(" ".join(deva), 1, 0.0, "strict")[0]
+        label = raw_label.removeprefix("__label__")
+        confidence = float(probability)
     except Exception as exc:
         logger.exception("IndicLID language prediction failed")
         return heuristic_language, (

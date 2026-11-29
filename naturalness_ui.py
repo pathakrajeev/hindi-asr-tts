@@ -1,6 +1,6 @@
-"""Naturalness mode: run the human-likeness pipeline, inspect results, and run the listening test.
+"""Batch Research steps 3-5: MFA word durations, fine-tuning and cloning, held-out evaluation.
 
-Every step calls naturalness.py, the same code the CLI (naturalness_cli.py) uses.
+Every button calls naturalness.py (the same code as naturalness_cli.py, which keeps the advanced steps).
 """
 from __future__ import annotations
 
@@ -13,40 +13,14 @@ import streamlit as st
 
 import naturalness as nat
 
-SECTIONS = {
-    "pipeline": ":material/account_tree: Pipeline",
-    "results": ":material/query_stats: Results",
-    "listen": ":material/headphones: Listening test",
-    "listen_results": ":material/how_to_vote: Listening results",
+BASELINE = "mms-tts-hin"
+FINE_TUNED = "mms-tts-hin-ft"
+REPORT_COLUMNS = {
+    "system": "system", "sentences": "test sentences", "word_mae_ms": "word timing error (ms)",
+    "mean_diff_ms (human-machine)": "human − machine (ms)", "rhythm_corr": "rhythm match (0-1)",
+    "pause_f1": "pause placement (0-1)", "speaker_sim": "speaker similarity", "utmos": "UTMOS (1-5)",
+    "synthetic_prob": "deepfake score (0-1)",
 }
-
-
-def _status_table(corpus: nat.Corpus) -> pd.DataFrame:
-    sources = [nat.HUMAN, *corpus.systems()]
-    texts = corpus.text_of()
-    rows = []
-    for source in sources:
-        for speaker in corpus.speakers():
-            audio = sum(corpus.audio(source, speaker, sid) is not None for sid in texts)
-            grids = sum(corpus.textgrid(source, speaker, sid).is_file() for sid in texts)
-            rows.append({"source": source, "speaker": speaker, "audio files": audio, "aligned": grids,
-                         "stimuli": len(texts)})
-    return pd.DataFrame(rows)
-
-
-def _has_analysis_artifacts(corpus: nat.Corpus) -> bool:
-    if corpus.durations_csv.is_file() or corpus.pairs_csv.is_file():
-        return True
-    return any(
-        folder.is_dir() and any(path.is_file() for path in folder.rglob("*"))
-        for folder in (
-            corpus.root / "generated",
-            corpus.root / "alignments",
-            corpus.root / "models",
-            corpus.root / "eval",
-            corpus.root / "speakers",
-        )
-    )
 
 
 def _run(label: str, fn):
@@ -68,26 +42,6 @@ def _run(label: str, fn):
             return None
 
 
-GUIDED_STEPS = {
-    1: "Recordings",
-    2: "Baseline",
-    3: "Improve timing",
-    4: "Evaluate",
-}
-BASELINE = "mms-tts-hin"
-FINE_TUNED = "mms-tts-hin-ft"
-
-
-def _count(corpus: nat.Corpus, source: str, grids: bool = False) -> tuple[int, int]:
-    ids = list(corpus.text_of())
-    total = len(ids) * len(corpus.speakers())
-    found = 0
-    for speaker in corpus.speakers():
-        for sid in ids:
-            found += corpus.textgrid(source, speaker, sid).is_file() if grids else corpus.audio(source, speaker, sid) is not None
-    return found, total
-
-
 def _systems_with_pairs(corpus: nat.Corpus, split: str | None = None) -> set[str]:
     if not corpus.pairs_csv.is_file():
         return set()
@@ -102,476 +56,28 @@ def _systems_with_pairs(corpus: nat.Corpus, split: str | None = None) -> set[str
     return set(pairs.system)
 
 
-def _guided_progress(corpus: nat.Corpus) -> dict[int, bool]:
-    human_audio, total = _count(corpus, nat.HUMAN)
-    return {
-        1: total > 0 and human_audio == total,
-        2: BASELINE in _systems_with_pairs(corpus, "test"),
-        3: bool(_systems_with_pairs(corpus, "test") - {BASELINE}),
-        4: (corpus.root / "eval").is_dir() and any(p.is_file() for p in (corpus.root / "eval").rglob("*")),
-    }
-
-
-def _align_and_rebuild(corpus: nat.Corpus, systems: list[str], lexicon: str, force: bool, log) -> dict:
-    result = nat.align_corpus(corpus, [nat.HUMAN, *systems], force=force, word_lexicon=lexicon or None, log=log)
-    durations = nat.build_durations(corpus)
-    pairs = nat.build_pairs(corpus, durations)
-    log(f"{len(durations)} aligned words; {len(pairs)} human/machine word pairs")
-    if result.get("oov_words"):
-        log(f"{len(result['oov_words'])} out-of-vocabulary word(s): " + ", ".join(result["oov_words"][:30]))
-    return result
-
-
-def _render_recording_import(corpus: nat.Corpus, expander: bool = False) -> None:
-    if expander:
-        with st.expander("Import pilot recordings"):
-            _render_recording_import(corpus)
-        return
-    st.caption(
-        "Upload audio named `S01__sent_001.wav` for human stimulus recordings, "
-        "with optional matching `S01__sent_001.txt` to verify its transcript. For voice cloning, "
-        "upload `S01__passage.wav` and matching `S01__passage.txt`. Stimulus transcript files "
-        "must match the frozen corpus text; they are checked but not stored. Existing files are never overwritten."
-    )
-    audio_uploads = st.file_uploader(
-        "Human recordings and read-aloud cloning passages",
-        type=[suffix.lstrip(".") for suffix in nat.AUDIO_SUFFIXES],
-        accept_multiple_files=True,
-        key="nat_recordings_upload",
-    )
-    transcript_uploads = st.file_uploader(
-        "Optional stimulus checks and read-aloud passage transcripts (.txt)",
-        type=["txt"],
-        accept_multiple_files=True,
-        key="nat_passage_text_upload",
-    )
-    if st.button("Import recordings", key="nat_import_recordings", disabled=not audio_uploads):
+def _shared_recordings(shared) -> tuple[list[tuple[str, bytes, str]], tuple[str, bytes, str] | None, list[str]]:
+    """Pair the project-level audio uploads with same-stem transcripts."""
+    if not shared:
+        return [], None, []
+    uploads, references, passage_audio, passage_text = shared
+    texts = {}
+    for ref in references or []:
         try:
-            counts = nat.import_recordings(corpus, audio_uploads, transcript_uploads or [])
-            st.success(
-                f"Imported {counts['stimuli']} human stimulus recording(s) and "
-                f"{counts['passages']} cloning passage(s); "
-                f"verified {counts['verified_transcripts']} stimulus transcript(s)."
-            )
-        except Exception as exc:
-            st.error(f"Recording import failed: {type(exc).__name__}: {exc}")
-
-
-def _render_guided(corpus: nat.Corpus) -> None:
-    import torch
-
-    st.session_state.setdefault("nat_step", 1)
-    step = int(st.session_state["nat_step"])
-    header = st.container()
-    device_options = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-
-    with st.container(border=True):
-        st.markdown(f"### Step {step} of {len(GUIDED_STEPS)} · {GUIDED_STEPS[step]}")
-        if step == 1:
-            st.caption("Import your human recordings. Each must be named `S01__sent_001.wav`, matching a stimulus ID.")
-            _render_recording_import(corpus)
-            not_wav = nat.non_wav_recordings(corpus)
-            if not_wav and st.button(f"Convert {len(not_wav)} recording(s) to WAV", key="nat_convert_wav",
-                                     icon=":material/audio_file:"):
-                if _run("Converting recordings to WAV", lambda log: nat.convert_recordings_to_wav(corpus, log=log)):
-                    st.rerun()
-            found, total = _count(corpus, nat.HUMAN)
-            st.metric("Human recordings", f"{found} / {total}")
-            if total and found < total:
-                st.info("Every stimulus needs a human recording before the baseline can be compared.")
-        elif step == 2:
-            st.caption(f"Generates `{BASELINE}` speech for every stimulus, aligns it and the human audio with "
-                       "MFA, and builds the word-pair table, all in one run.")
-            device = st.selectbox("Local model device", device_options, key="nat_device")
-            lexicon = st.text_input("Optional word lexicon path", key="nat_word_lexicon",
-                                    help="UTF-8 lines: word<TAB>phone phone. Only needed for out-of-vocabulary words.").strip()
-            redo = st.toggle("Redo files that already exist", key="nat_redo_base")
-            if st.button("Run baseline: generate → align → compare", type="primary", key="nat_run_base",
-                         icon=":material/play_arrow:"):
-                def run_base(log):
-                    nat.generate(corpus, BASELINE, device=device, force=redo, log=log)
-                    return _align_and_rebuild(corpus, [BASELINE], lexicon, redo, log)
-                _run("Baseline pipeline", run_base)
-            if corpus.durations_csv.is_file():
-                st.dataframe(nat.alignment_coverage(corpus), hide_index=True,
-                             alt="Alignment and word coverage per source")
-        elif step == 3:
-            st.caption("Pick one way to improve machine timing. Each runs end to end and is evaluated on the "
-                       "untouched test split.")
-            method = st.segmented_control(
-                "Method", ["finetune", "layer"], default="finetune", key="nat_method",
-                format_func={"finetune": "Fine-tune MMS duration predictor",
-                             "layer": "Duration-correction layer"}.get,
-            ) or "finetune"
-            device = st.selectbox("Local model device", device_options, key="nat_device_ft")
-            lexicon = st.session_state.get("nat_word_lexicon", "").strip()
-            if method == "finetune":
-                st.warning("MMS Hindi is licensed CC-BY-NC 4.0; use the fine-tuned model only as that license allows.")
-                left, right = st.columns(2)
-                epochs = left.number_input("Maximum epochs", 1, 200, 50, key="nat_mms_ft_epochs")
-                lr = right.number_input("Learning rate", 0.000001, 0.001, 0.00001, 0.000001,
-                                        format="%.6f", key="nat_mms_ft_lr")
-                if st.button("Run: fine-tune → generate → align → compare", type="primary", key="nat_run_ft",
-                             icon=":material/model_training:", disabled=not _systems_with_pairs(corpus)):
-                    def run_ft(log):
-                        import mms_finetune
-                        mms_finetune.fine_tune_duration_predictor(
-                            corpus, epochs=int(epochs), learning_rate=float(lr), device=device, log=log)
-                        nat.generate(corpus, FINE_TUNED, device=device, force=True, log=log)
-                        return _align_and_rebuild(corpus, [BASELINE, FINE_TUNED], lexicon, False, log)
-                    _run("Fine-tuning pipeline", run_ft)
-            else:
-                st.caption("Learns per-word duration and pause corrections on train, picks the best on dev, and "
-                           "time-stretches the baseline audio.")
-                if st.button("Run: train → apply → align → compare", type="primary", key="nat_run_layer",
-                             icon=":material/auto_fix_high:", disabled=not _systems_with_pairs(corpus)):
-                    def run_layer(log):
-                        model, _report = nat.train_duration_model(nat.load_pairs(corpus, BASELINE))
-                        model.save(corpus.model_path(BASELINE), {"system": BASELINE, "word_model": model.word_kind,
-                                                                 "pause_model": model.pause_kind, **model.trained_on})
-                        log(f"selected word={model.word_kind}, pause={model.pause_kind}")
-                        nat.correct_system(corpus, BASELINE, log=log)
-                        return _align_and_rebuild(corpus, [BASELINE, f"{BASELINE}+dur"], lexicon, False, log)
-                    _run("Correction-layer pipeline", run_layer)
+            texts[Path(ref.name).stem.casefold()] = ref.getvalue().decode("utf-8-sig").strip()
+        except UnicodeDecodeError:
+            texts[Path(ref.name).stem.casefold()] = ""
+    recordings, unmatched = [], []
+    for upload in uploads or []:
+        text = texts.get(Path(upload.name).stem.casefold(), "")
+        if text:
+            recordings.append((upload.name, upload.getvalue(), text))
         else:
-            valid = sorted(_systems_with_pairs(corpus, "test"))
-            missing = [s for s in corpus.systems() if s not in valid]
-            if missing:
-                st.info("Not evaluated (no valid aligned test pairs): " + ", ".join(missing))
-            chosen = st.multiselect("Systems to evaluate", valid, default=valid, key="nat_eval_systems")
-            acoustic = st.toggle("Acoustic metrics (F0, speaker similarity, UTMOS, detector; downloads models)",
-                                 key="nat_eval_acoustic")
-            left, right = st.columns(2)
-            if left.button("Evaluate on test", type="primary", key="nat_eval", disabled=not chosen,
-                           icon=":material/analytics:", width="stretch"):
-                _run("Evaluating", lambda log: nat.evaluate(corpus, chosen, "test", acoustic=acoustic, log=log))
-            if right.button("Build listening kit", key="nat_kit", disabled=not chosen,
-                            icon=":material/headphones:", width="stretch"):
-                _run("Building listening test", lambda log: log(f"{len(nat.build_listening_test(corpus, chosen))} trials"))
-            st.caption("Open the Results and Listening test sections above to view the outcome.")
-
-    done = _guided_progress(corpus)
-    with header:
-        st.markdown("  →  ".join(
-            f"{'✅' if done[i] else ('▶️' if i == step else '○')} {i} {label}" for i, label in GUIDED_STEPS.items()
-        ))
-    back, forward, skip = st.columns(3)
-    if back.button("Back", key="nat_back", disabled=step == 1, icon=":material/arrow_back:", width="stretch"):
-        st.session_state["nat_step"] = step - 1
-        st.rerun()
-    if forward.button("Next", key="nat_next", disabled=step == len(GUIDED_STEPS) or not done[step],
-                      type="primary", icon=":material/arrow_forward:", width="stretch"):
-        st.session_state["nat_step"] = step + 1
-        st.rerun()
-    if step == 3 and skip.button("Skip to evaluation", key="nat_skip", width="stretch",
-                                 disabled=not done[2]):
-        st.session_state["nat_step"] = 4
-        st.rerun()
-
-
-def _render_pipeline(corpus: nat.Corpus) -> None:
-    if not corpus.stimuli_csv.is_file():
-        st.info("Create the corpus first, then add recordings to the folders it creates.",
-                title="No corpus at this folder")
-        with st.form("nat_create_corpus"):
-            sentences_text = st.text_area(
-                "Pilot stimuli (one sentence per line)",
-                help="Start with a small pilot. Each line becomes one stimulus; keep this wording fixed after splitting.",
-                height=180,
-            )
-            speaker_ids = st.text_input("Speaker IDs", value="S01", help="Separate multiple IDs with commas.")
-            submitted = st.form_submit_button("Create corpus and fixed splits", type="primary")
-        if submitted:
-            try:
-                sentences = [line.strip() for line in sentences_text.splitlines() if line.strip()]
-                if len({nat.mfa_text(sentence) for sentence in sentences}) < 3:
-                    raise ValueError(
-                        "Enter at least three unique stimulus sentences, one per line, to create "
-                        "non-empty train/dev/test splits."
-                    )
-                speakers = [value.strip() for value in speaker_ids.split(",") if value.strip()]
-                if not speakers:
-                    raise ValueError("Enter at least one speaker ID.")
-                created = nat.init_corpus(corpus.root, sentences, speakers)
-                split = nat.make_splits(created)
-                st.success(
-                    f"Created {len(created.stimuli())} stimuli with fixed splits: "
-                    f"{split.split.value_counts().to_dict()}."
-                )
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not create corpus: {type(exc).__name__}: {exc}")
-        return
-
-    if not corpus.splits_csv.is_file():
-        st.warning(
-            "This corpus has stimuli but no `splits.csv`. Training and evaluation require fixed "
-            "train/dev/test assignments."
-        )
-        if _has_analysis_artifacts(corpus):
-            st.error(
-                "Generated audio, alignments, models, or evaluation files already exist. Creating "
-                "splits now could introduce test-set leakage. Restore this corpus's original splits.csv "
-                "from backup, or start a fresh corpus."
-            )
-        elif len(corpus.stimuli()) < 3:
-            st.info(
-                f"This incomplete corpus has {len(corpus.stimuli())} unique stimulus sentence(s). "
-                "Add enough additional unique sentences to reach at least three; existing sentence IDs "
-                "and wording will be preserved."
-            )
-            with st.form("nat_add_missing_stimuli"):
-                additional_text = st.text_area(
-                    "Additional stimuli (one new sentence per line)",
-                    help="Add at least two unique sentences if the corpus currently has only one.",
-                    height=140,
-                )
-                submitted = st.form_submit_button("Add stimuli and create fixed splits", type="primary")
-            if submitted:
-                try:
-                    additions = [line.strip() for line in additional_text.splitlines() if line.strip()]
-                    current_texts = corpus.stimuli().text.tolist()
-                    combined = [*current_texts, *additions]
-                    if len({nat.mfa_text(sentence) for sentence in combined}) < 3:
-                        raise ValueError(
-                            "The combined corpus must contain at least three unique sentences. "
-                            "Add more distinct sentences and try again."
-                        )
-                    updated = nat.append_stimuli(corpus, additions)
-                    split = nat.make_splits(corpus)
-                    st.success(
-                        f"Added {len(updated) - len(current_texts)} stimulus sentence(s) and created "
-                        f"fixed splits: {split.split.value_counts().to_dict()}."
-                    )
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not complete the corpus: {type(exc).__name__}: {exc}")
-        elif st.button(
-            "Create fixed train/dev/test splits",
-            key="nat_recover_splits",
-            icon=":material/splitscreen:",
-        ):
-            try:
-                split = nat.make_splits(corpus)
-                st.success(f"Created fixed splits: {split.split.value_counts().to_dict()}.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not create splits: {type(exc).__name__}: {exc}")
-        return
-
-    if not st.toggle("Show all individual steps (advanced)", key="nat_advanced"):
-        for issue in nat.validate_corpus(corpus):
-            if issue["level"] != "ok":
-                {"error": st.error, "warning": st.warning}[issue["level"]](issue["message"])
-        _render_guided(corpus)
-        return
-
-    _render_recording_import(corpus, expander=True)
-
-    st.markdown("#### Corpus check")
-    not_wav = nat.non_wav_recordings(corpus)
-    if not_wav and st.button(f"Convert {len(not_wav)} recording(s) to WAV", key="nat_convert_wav",
-                             icon=":material/audio_file:",
-                             help="Decodes m4a/mp3 to 16-bit WAV; originals are moved to _original_audio, not deleted."):
-        converted = _run("Converting recordings to WAV", lambda log: nat.convert_recordings_to_wav(corpus, log=log))
-        if converted and converted["skipped"]:
-            st.warning("Not converted: " + "; ".join(converted["skipped"][:10]))
-        elif converted:
-            st.rerun()
-    for issue in nat.validate_corpus(corpus):
-        {"error": st.error, "warning": st.warning, "ok": st.success}[issue["level"]](issue["message"])
-    st.dataframe(_status_table(corpus), hide_index=True, alt="Audio and alignment counts per source and speaker")
-
-    systems = corpus.systems()
-    st.markdown("#### Steps")
-    st.caption("Same order as NATURALNESS.md. Long steps (generation, MFA) are faster from the CLI.")
-    import torch
-
-    device_options = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-    device = st.selectbox("Local model device", device_options, key="nat_device")
-
-    with st.container(border=True):
-        st.markdown("**1 · Generate machine speech**")
-        system = st.selectbox("TTS system", [*nat.STOCK_SYSTEMS, *nat.CLONE_SYSTEMS], key="nat_gen_system")
-        speaker_consent = False
-        if system in nat.CLONE_SYSTEMS:
-            speaker_consent = st.checkbox(
-                "I have explicit permission from every speaker to clone and generate their voice.",
-                key="nat_clone_consent",
-            )
-            st.caption("Use only the separate read-aloud passage for cloning; never use the test recordings.")
-        can_generate = system not in nat.CLONE_SYSTEMS or speaker_consent
-        if st.button(
-            "Generate all stimuli",
-            key="nat_gen",
-            icon=":material/record_voice_over:",
-            disabled=not can_generate,
-        ):
-            _run(
-                f"Generating {system}",
-                lambda log: nat.generate(
-                    corpus, system, device=device, speaker_consent=speaker_consent, log=log,
-                ),
-            )
-
-    with st.container(border=True):
-        st.markdown("**2 · MFA word alignment**")
-        sources = st.multiselect("Sources", [nat.HUMAN, nat.CLONE_REF, *systems], default=[nat.HUMAN, *systems],
-                                 key="nat_align_sources")
-        word_lexicon = st.text_input(
-            "Optional supplemental word lexicon path",
-            help="UTF-8 lines: word<TAB>phone phone. Use acoustic-model phone symbols for Latin/code-mixed words.",
-            key="nat_word_lexicon",
-        ).strip()
-        force = st.toggle("Re-align files that already have a TextGrid", key="nat_align_force")
-        if st.button("Align", key="nat_align", icon=":material/align_horizontal_left:", disabled=not sources):
-            def align(log):
-                result = nat.align_corpus(
-                    corpus, sources, force=force, word_lexicon=word_lexicon or None, log=log,
-                )
-                log(
-                    f"Aligned {result['aligned']} of {result['requested']} requested file(s); "
-                    f"{result.get('skipped_existing', 0)} already aligned."
-                )
-                if result.get("oov_words"):
-                    log(
-                        f"{len(result['oov_words'])} unresolved word(s) were not in the lexicon: "
-                        + ", ".join(result["oov_words"][:30])
-                    )
-                return result
-            _run("Running MFA", align)
-        with st.expander("Use TextGrids from another aligner instead"):
-            st.caption("Folder layout: `<folder>/<speaker>/<sentence_id>.TextGrid`. Each grid is checked "
-                       "against the stimulus text; mismatches are rejected. Use one aligner for every "
-                       "source you compare.")
-            ext_source = st.selectbox("Source these TextGrids belong to", [nat.HUMAN, *systems],
-                                      key="nat_import_source")
-            ext_folder = st.text_input("TextGrid folder", key="nat_import_folder").strip()
-            if st.button("Import TextGrids", key="nat_import_grids", disabled=not ext_folder,
-                         icon=":material/upload_file:"):
-                def do_import(log):
-                    result = nat.import_alignments(corpus, ext_source, ext_folder)
-                    log(f"Imported {result['imported']}; skipped {result['skipped_existing']} existing.")
-                    for line in result["rejected"]:
-                        log(f"Rejected: {line}")
-                    return result
-                _run("Importing TextGrids", do_import)
-
-    with st.container(border=True):
-        st.markdown("**3 · Word durations and human − machine diff**")
-        if st.button("Compute durations.csv and pairs.csv", key="nat_dur", icon=":material/timer:"):
-            def step(log):
-                durations = nat.build_durations(corpus)
-                pairs = nat.build_pairs(corpus, durations)
-                log(f"{len(durations)} aligned words; {len(pairs)} human/machine word pairs")
-                coverage = nat.alignment_coverage(corpus, durations=durations)
-                log("Alignment and word coverage:")
-                for row in coverage.to_dict("records"):
-                    log(row)
-                if not pairs.empty:
-                    bad = durations[durations.flag != "ok"]
-                    if not bad.empty:
-                        log(f"{bad[['speaker', 'sentence_id']].drop_duplicates().shape[0]} sentence(s) contain flagged words and are excluded from paired scoring.")
-            _run("Building duration tables", step)
-        if corpus.durations_csv.is_file():
-            coverage = nat.alignment_coverage(corpus)
-            st.dataframe(
-                coverage,
-                hide_index=True,
-                alt="MFA file and word coverage, including out-of-vocabulary words",
-            )
-            durations = pd.read_csv(corpus.durations_csv, keep_default_na=False)
-            flagged = durations[durations.flag != "ok"]
-            if not flagged.empty:
-                st.markdown("**Flagged words** (each one removes its whole sentence from paired scoring)")
-                st.dataframe(
-                    flagged[["source", "speaker", "sentence_id", "word_idx", "word", "start_s", "end_s", "dur_s",
-                             "flag"]].assign(dur_ms=lambda f: (f.dur_s * 1000).round(1)).drop(columns="dur_s"),
-                    hide_index=True, alt="Words excluded by the alignment quality flags",
-                )
-            st.download_button("Download durations.csv", corpus.durations_csv.read_bytes(), "durations.csv",
-                               "text/csv", key="nat_dl_durations", icon=":material/download:")
-            if int(coverage["OOV words"].sum()) > 0:
-                st.warning(
-                    "Some words were out of vocabulary and their sentences are excluded from duration "
-                    "training/evaluation. Add pronunciations in the supplemental word lexicon and realign."
-                )
-
-    with st.container(border=True):
-        st.markdown("**4 · Train and apply the duration-correction layer**")
-        base = [s for s in systems if "+" not in s]
-        target = st.selectbox("System to correct", base, key="nat_train_system")
-        left, right = st.columns(2)
-        if left.button("Train (train split, choose on dev)", key="nat_train", disabled=not target,
-                       icon=":material/model_training:", width="stretch"):
-            def train(log):
-                model, report = nat.train_duration_model(nat.load_pairs(corpus, target))
-                model.save(corpus.model_path(target), {"system": target, "word_model": model.word_kind,
-                                                       "pause_model": model.pause_kind, **model.trained_on})
-                report.to_csv(corpus.root / "models" / f"{nat._safe(target)}_dev_selection.csv", index=False)
-                log(f"selected word={model.word_kind}, pause={model.pause_kind}")
-                if not model.trained_on.get("beats_no_correction_on_dev", True):
-                    st.warning("No candidate beat leaving the machine timing unchanged on dev, so applying "
-                               "the layer will not change the audio. Add train sentences or check alignments.")
-            _run(f"Training layer for {target}", train)
-        oracle = st.toggle("Oracle (real human durations; a ceiling, not a result)", key="nat_oracle")
-        if right.button("Apply to dev + test", key="nat_correct", disabled=not target,
-                        icon=":material/auto_fix_high:", width="stretch"):
-            _run(f"Correcting {target}", lambda log: nat.correct_system(corpus, target, oracle=oracle, log=log))
-        st.caption("After applying, align the new `+dur` system (step 2) and recompute durations (step 3).")
-
-    with st.container(border=True):
-        st.markdown("**5 · Fine-tune the MMS-TTS duration predictor**")
-        st.caption(
-            "Uses valid `mms-tts-hin` pairs: train sentences update MMS's stochastic duration predictor, "
-            "dev sentences select the checkpoint, and test sentences are untouched. The text encoder, "
-            "flow, and waveform decoder stay frozen; this is not full end-to-end VITS fine-tuning."
-        )
-        st.warning(
-            "The MMS Hindi checkpoint is licensed CC-BY-NC 4.0. Use the fine-tuned model only in ways "
-            "allowed by that license."
-        )
-        left, right = st.columns(2)
-        epochs = left.number_input("Maximum epochs", min_value=1, max_value=200, value=50, step=1,
-                                   key="nat_mms_ft_epochs")
-        learning_rate = right.number_input(
-            "Learning rate", min_value=0.000001, max_value=0.001, value=0.00001, step=0.000001,
-            format="%.6f", key="nat_mms_ft_lr",
-        )
-        if st.button(
-            "Fine-tune MMS duration predictor",
-            key="nat_mms_ft",
-            icon=":material/model_training:",
-            disabled="mms-tts-hin" not in systems,
-        ):
-            import mms_finetune
-
-            _run(
-                "Fine-tuning MMS-TTS",
-                lambda log: mms_finetune.fine_tune_duration_predictor(
-                    corpus,
-                    epochs=int(epochs),
-                    learning_rate=float(learning_rate),
-                    device=device,
-                    log=log,
-                ),
-            )
-        st.caption(
-            "After training, generate `mms-tts-hin-ft`, align it, rebuild durations, and evaluate it on test."
-        )
-
-    with st.container(border=True):
-        st.markdown("**6 · Evaluate and build the listening test**")
-        chosen = st.multiselect("Systems", systems, default=systems, key="nat_eval_systems")
-        acoustic = st.toggle("Acoustic metrics (F0, speaker similarity, UTMOS, detector; downloads models)",
-                             key="nat_eval_acoustic")
-        left, right = st.columns(2)
-        if left.button("Evaluate on test", key="nat_eval", disabled=not chosen, icon=":material/analytics:",
-                       width="stretch"):
-            _run("Evaluating", lambda log: nat.evaluate(corpus, chosen, "test", acoustic=acoustic, log=log))
-        if right.button("Build listening kit", key="nat_kit", disabled=not chosen, icon=":material/headphones:",
-                        width="stretch"):
-            _run("Building listening test", lambda log: log(f"{len(nat.build_listening_test(corpus, chosen))} trials"))
+            unmatched.append(upload.name)
+    passage = None
+    if passage_audio is not None and passage_text is not None:
+        passage = (passage_audio.name, passage_audio.getvalue(), passage_text.getvalue().decode("utf-8-sig").strip())
+    return recordings, passage, unmatched
 
 
 def _render_inspector(corpus: nat.Corpus) -> None:
@@ -623,70 +129,18 @@ def _render_inspector(corpus: nat.Corpus) -> None:
                            key="nat_dl_lexicon", icon=":material/download:")
 
 
-def _render_results(corpus: nat.Corpus) -> None:
-    report_path = corpus.root / "eval" / "report_test.csv"
-    if report_path.is_file():
-        report = pd.read_csv(report_path)
-        st.markdown("#### Test-set report")
-        st.caption("Lower word/pause RMSE and higher rhythm correlation = timing closer to the human. "
-                   "Rows marked oracle use real human durations and are a ceiling, not a result.")
-        st.dataframe(report, hide_index=True, alt="Objective metrics per system on the test split")
-        chart = alt.Chart(report).mark_bar().encode(
-            x=alt.X("word_rmse_ms:Q", title="Word-duration RMSE vs human (ms)"),
-            y=alt.Y("system:N", sort="x", title=None),
-            color=alt.Color("oracle:N", legend=alt.Legend(title="Oracle")),
-            tooltip=["system", alt.Tooltip("word_rmse_ms:Q", format=".1f"), alt.Tooltip("rhythm_corr:Q", format=".3f")])
-        st.altair_chart(chart, alt="Word-duration error per system")
-        st.download_button("Download report CSV", report_path.read_bytes(), report_path.name, "text/csv",
-                           icon=":material/download:")
-    else:
-        st.info("Run Evaluate in the Pipeline section first.", title="No evaluation report yet")
-
-    if corpus.stimuli_csv.is_file() and corpus.splits_csv.is_file():
-        if st.toggle("Show alignment inspector", key="nat_insp_on",
-                     help="Waveform, spectrogram and MFA word boundaries for one sentence."):
-            _render_inspector(corpus)
-    if not corpus.pairs_csv.is_file():
-        return
-    pairs = nat.load_pairs(corpus)
-    if pairs.empty:
-        st.info("No valid human/TTS word pairs yet. Review coverage, alignments, and OOV words first.")
-        return
-    st.markdown("#### Human vs machine word durations")
-    system = st.selectbox("System", sorted(pairs.system.unique()), key="nat_res_system")
-    split = st.segmented_control("Split", list(nat.SPLITS), default="test", key="nat_res_split")
-    view = pairs[(pairs.system == system) & (pairs.split == (split or "test"))]
-    if view.empty:
-        st.caption("No pairs for this system and split.")
-        return
-    a, b, c = st.columns(3)
-    a.metric("Words", f"{len(view):,}", border=True)
-    b.metric("Mean diff (human − machine)", f"{1000 * view.diff_s.mean():+.0f} ms", border=True)
-    c.metric("Mean |diff|", f"{1000 * view.diff_s.abs().mean():.0f} ms", border=True)
-    top = float(max(view.dur_s_h.max(), view.dur_s_m.max()))
-    scatter = alt.Chart(view).mark_circle(size=40, opacity=0.6).encode(
-        x=alt.X("dur_s_m:Q", title="Machine word duration (s)", scale=alt.Scale(domain=[0, top])),
-        y=alt.Y("dur_s_h:Q", title="Human word duration (s)", scale=alt.Scale(domain=[0, top])),
-        tooltip=["sentence_id", "word", alt.Tooltip("dur_s_h:Q", format=".3f"), alt.Tooltip("dur_s_m:Q", format=".3f")])
-    diagonal = alt.Chart(pd.DataFrame({"x": [0, top], "y": [0, top]})).mark_line(strokeDash=[4, 4], color="gray").encode(
-        x="x:Q", y="y:Q")
-    st.altair_chart(scatter + diagonal, alt="Scatter of human against machine duration for each word; "
-                                            "points on the dashed line match exactly")
-    st.dataframe(view[["speaker", "sentence_id", "word_idx", "word", "dur_s_h", "dur_s_m", "diff_s",
-                       "pause_after_s_h", "pause_after_s_m"]], hide_index=True, alt="Word-level duration pairs")
-
-    selection = corpus.root / "models" / f"{nat._safe(system)}_dev_selection.csv"
-    if selection.is_file():
-        st.markdown("#### Correction-layer model selection (dev split)")
-        st.dataframe(pd.read_csv(selection), hide_index=True, alt="Dev-set error for each candidate model")
-
-
 def _render_listening(corpus: nat.Corpus) -> None:
     trials_path = corpus.root / "listening" / "trials.csv"
     if not trials_path.is_file():
-        st.info("Build the listening kit in the Pipeline section first.", title="No listening test yet")
+        st.info("Click 'Build listening test' above first.", title="No listening test yet")
         return
-    trials = pd.read_csv(trials_path, dtype=str)
+    try:
+        trials = pd.read_csv(trials_path, dtype=str)
+    except pd.errors.EmptyDataError:
+        trials = pd.DataFrame()
+    if trials.empty:
+        st.info("The listening test has no trials: it needs test sentences with both human and machine audio.")
+        return
     listener = st.session_state.get("nat_listener")
     if not listener:
         with st.form("nat_listener_form"):
@@ -763,17 +217,420 @@ def _render_listening_results(corpus: nat.Corpus) -> None:
     st.caption("Hugging Face Spaces storage is not persistent: download responses after each session.")
 
 
-def render_naturalness_mode() -> None:
-    st.subheader("Naturalness · human vs machine timing")
-    root = st.text_input("Corpus folder", value=str(nat.DEFAULT_ROOT), key="nat_root")
-    corpus = nat.Corpus(Path(root))
-    section = st.segmented_control("Section", list(SECTIONS), format_func=SECTIONS.get, default="pipeline",
-                                   key="nat_section", label_visibility="collapsed")
-    if section == "pipeline" or section is None:
-        _render_pipeline(corpus)
-    elif section == "results":
-        _render_results(corpus)
-    elif section == "listen":
-        _render_listening(corpus)
+def _align_and_rebuild(corpus: nat.Corpus, systems: list[str], log) -> dict:
+    """MFA on the human recordings and the given systems, then word durations and human − machine diffs."""
+    result = nat.align_corpus(corpus, [nat.HUMAN, *systems], log=log)
+    durations = nat.build_durations(corpus)
+    pairs = nat.build_pairs(corpus, durations)
+    log(f"{len(durations)} aligned words; {len(pairs)} human/machine word pairs")
+    if result.get("oov_words"):
+        log("Out-of-vocabulary words (their sentences are skipped): " + ", ".join(result["oov_words"][:30]))
+    return result
+
+
+NEEDS = {  # minimums enforced by mms_finetune.py and naturalness.train_duration_model
+    "finetune": {"train": 5, "dev": 2, "train_words": 0},
+    "correct": {"train": 5, "dev": 1, "train_words": 20},
+}
+
+
+def _usable(corpus: nat.Corpus, system: str) -> dict:
+    """Sentences and words per split that have valid human/machine pairs for `system`."""
+    pairs = nat.load_pairs(corpus, system) if corpus.pairs_csv.is_file() else pd.DataFrame()
+    out = {}
+    for split in nat.SPLITS:
+        part = pairs[pairs.split == split] if not pairs.empty else pairs
+        out[split] = part[["speaker", "sentence_id"]].drop_duplicates().shape[0] if not part.empty else 0
+    out["train_words"] = int((pairs.split == "train").sum()) if not pairs.empty else 0
+    return out
+
+
+def _shortfall(corpus: nat.Corpus, system: str, method: str) -> str:
+    """Empty when `system` has enough usable data for `method`, else a plain explanation."""
+    have, need = _usable(corpus, system), NEEDS[method]
+    missing = [f"{need[k]} {k} sentences (have {have[k]})" for k in ("train", "dev") if have[k] < need[k]]
+    if have["train_words"] < need["train_words"]:
+        missing.append(f"{need['train_words']} train words (have {have['train_words']})")
+    return ("Needs " + ", ".join(missing) + ". Start a new corpus with more sentences (step 3).") if missing else ""
+
+
+def _dropped(corpus: nat.Corpus, system: str) -> pd.DataFrame:
+    """Recorded sentences that give no valid pairs for `system`, with the reason."""
+    if not corpus.durations_csv.is_file():
+        return pd.DataFrame()
+    durations = pd.read_csv(corpus.durations_csv, keep_default_na=False, dtype={"speaker": str, "sentence_id": str})
+    usable = set()
+    if corpus.pairs_csv.is_file():
+        pairs = nat.load_pairs(corpus, system)
+        usable = set(zip(pairs.speaker, pairs.sentence_id)) if not pairs.empty else set()
+    splits, texts, rows = corpus.splits(), corpus.text_of(), []
+    for speaker in corpus.speakers():
+        for sid, text in texts.items():
+            if (speaker, sid) in usable or corpus.audio(nat.HUMAN, speaker, sid) is None:
+                continue
+            reasons = []
+            for source in (nat.HUMAN, system):
+                if not corpus.textgrid(source, speaker, sid).is_file():
+                    reasons.append(f"{source}: not aligned")
+                    continue
+                d = durations[(durations.source == source) & (durations.speaker == speaker)
+                              & (durations.sentence_id == sid) & (durations.flag != "ok")]
+                reasons += [f"{source}: '{w}' {f}" for w, f in zip(d.word, d.flag)][:3]
+            rows.append({"split": splits.get(sid, ""), "sentence": sid, "text": text,
+                         "why dropped": "; ".join(reasons) or "words differ between human and machine"})
+    return pd.DataFrame(rows)
+
+
+def _start_new_corpus(corpus: nat.Corpus) -> Path:
+    """Move the current corpus aside (nothing is deleted) so a new split can be made."""
+    target = corpus.root.with_name(f"{corpus.root.name}_old_{time.strftime('%Y%m%d_%H%M%S')}")
+    corpus.root.rename(target)
+    return target
+
+
+def _device() -> str:
+    import torch
+
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _import_uploads(corpus: nat.Corpus, speaker: str, recordings, passage) -> dict:
+    """Create the corpus and its fixed split from the uploads, or add only what is not stored yet."""
+    if not corpus.stimuli_csv.is_file():
+        return nat.import_shared_recordings(corpus, speaker, recordings, passage)
+    by_text = {nat.mfa_text(text): sid for sid, text in corpus.text_of().items()}
+    new = [r for r in recordings if nat.mfa_text(r[2]) in by_text
+           and corpus.audio(nat.HUMAN, speaker, by_text[nat.mfa_text(r[2])]) is None]
+    if passage is not None and corpus.audio(nat.CLONE_REF, speaker, "passage") is not None:
+        passage = None
+    if new:
+        return nat.import_shared_recordings(corpus, speaker, new, passage)
+    if passage is not None:
+        name, data, text = passage
+        return nat.import_recordings(
+            corpus, [nat._NamedBytes(f"{speaker}__passage{Path(name).suffix.lower()}", data)],
+            [nat._NamedBytes(f"{speaker}__passage.txt", text.encode("utf-8"))])
+    return {"stimuli": 0, "passages": 0}
+
+
+def _has_passage(corpus: nat.Corpus) -> bool:
+    return bool(corpus.speakers()) and all(
+        corpus.audio(nat.CLONE_REF, s, "passage") is not None for s in corpus.speakers())
+
+
+def _make_voice(corpus: nat.Corpus, system: str, log) -> None:
+    """Generate one machine voice for every stimulus and align it, unless it already has word pairs."""
+    if system in _systems_with_pairs(corpus, "train"):
+        log(f"{system}: already generated and aligned")
+        return
+    if system in nat.CLONE_SYSTEMS:
+        # The 6-12 s cloning prompt is cut from the aligned passage, so align the passage first.
+        nat.align_corpus(corpus, [nat.CLONE_REF], log=log)
+        nat.generate(corpus, system, device=_device(), speaker_consent=True, log=log)
     else:
+        nat.generate(corpus, system, device=_device(), log=log)
+    _align_and_rebuild(corpus, [system], log)
+
+
+def _show_pairs(corpus: nat.Corpus, system: str) -> None:
+    pairs = nat.load_pairs(corpus, system) if corpus.pairs_csv.is_file() else pd.DataFrame()
+    if pairs.empty:
+        return
+    a, b, c = st.columns(3)
+    a.metric("Word pairs", f"{len(pairs):,}")
+    b.metric("Mean diff (human − machine)", f"{1000 * pairs.diff_s.mean():+.0f} ms",
+             help="Positive: the machine speaks faster than the person.")
+    c.metric("Mean |diff|", f"{1000 * pairs.diff_s.abs().mean():.0f} ms")
+    st.dataframe(pairs[["split", "sentence_id", "word", "dur_s_h", "dur_s_m", "diff_s"]].rename(columns={
+        "dur_s_h": "human (s)", "dur_s_m": "machine (s)", "diff_s": "diff (s)"}),
+        hide_index=True, width="stretch", height=240)
+
+
+PASSAGE_SECONDS = (120.0, 300.0)   # the protocol asks for a 2-5 minute read-aloud passage
+PASSAGE_MIN_SNR_DB = 20.0          # same level at which the app starts to consider denoising
+PASSAGE_MAX_CLIPPING = 0.005       # same level as the recording warning in Live and Research
+PASSAGE_MAX_BAD_PCT = 5.0          # above a few percent, the alignment needs a look
+
+
+@st.cache_data(show_spinner="Measuring the cloning passage…", max_entries=8)
+def _passage_audio_stats(path: str, modified: float) -> dict:
+    """Duration, clipping and VAD-based SNR. `modified` makes a replaced file get measured again."""
+    import librosa
+    import numpy as np
+
+    audio, rate = nat._load_mono(Path(path))
+    stats = {"seconds": len(audio) / rate, "clipping": float(np.mean(np.abs(audio) >= 0.999)),
+             "snr_db": float("nan"), "speech_pct": float("nan"), "error": ""}
+    y = librosa.resample(audio, orig_sr=rate, target_sr=nat.MFA_SR) if rate != nat.MFA_SR else audio
+    try:
+        from research import estimate_snr_db, normalize_rms, speech_mask
+        from speech_core import run_vad
+
+        normalized = normalize_rms(y)
+        mask = speech_mask(len(normalized), run_vad(normalized, nat.MFA_SR))
+        stats["snr_db"] = float(estimate_snr_db(normalized, mask, nat.MFA_SR))
+        stats["speech_pct"] = 100 * float(mask.mean()) if len(mask) else float("nan")
+    except Exception as exc:  # SNR is optional; the other measurements are still valid
+        stats["error"] = f"{type(exc).__name__}: {exc}"
+    return stats
+
+
+def _passage_alignment(corpus: nat.Corpus, speaker: str, seconds: float, text: str) -> dict:
+    """MFA quality on prosodic units, the same unit and limits used for the test sentences."""
+    import difflib
+
+    grid = corpus.textgrid(nat.CLONE_REF, speaker, "passage")
+    expected = nat.mfa_text(text).split()
+    got = [w["word"] for w in nat.word_intervals(grid, seconds)]
+    matcher = difflib.SequenceMatcher(None, expected, got, autojunk=False)
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    units, _ = nat.sentence_units(grid, text, seconds)
+    rows = []
+    for unit in units:
+        ms = round(unit["dur_s"] * 1000, 1)
+        long_ms = (nat.MAX_WORD_S + nat.LONG_PER_EXTRA_WORD_S * (unit["n_tokens"] - 1)) * 1000
+        ms_per_akshara = ms / max(unit["n_phones"], 1)
+        issue = ("oov" if unit["oov"] else "short" if ms < nat.MIN_WORD_S * 1000 else "long" if ms > long_ms
+                 else "squeezed" if ms_per_akshara < nat.COLLAPSE_MS_PER_PHONE else "")
+        rows.append({"word": unit["word"], "start (s)": round(unit["start_s"], 2), "duration (ms)": ms,
+                     "ms per akshara": round(ms_per_akshara, 0), "issue": issue})
+    table = pd.DataFrame(rows, columns=["word", "start (s)", "duration (ms)", "ms per akshara", "issue"])
+    return {"expected": len(expected), "matched": matched, "units": len(table),
+            "counts": table.issue.value_counts().to_dict(), "table": table}
+
+
+def _render_passage_check(corpus: nat.Corpus) -> None:
+    """Quality of the cloning reference. Shown here only: it never enters any benchmark or test score."""
+    import numpy as np
+
+    st.markdown("#### Cloning passage check")
+    st.caption("Quality of the reference used to clone the voice. It is not a test recording and is not part "
+               "of any ASR, TTS or timing score.")
+    speakers = [s for s in corpus.speakers() if corpus.audio(nat.CLONE_REF, s, "passage") is not None]
+    if not speakers:
+        st.info("No cloning passage saved yet. Add it in step 1 and click Save uploads.")
+        return
+    for speaker in speakers:
+        if len(speakers) > 1:
+            st.markdown(f"**{speaker}**")
+        path = corpus.audio(nat.CLONE_REF, speaker, "passage")
+        stats = _passage_audio_stats(str(path), path.stat().st_mtime)
+        snr, speech = stats["snr_db"], stats["speech_pct"]
+        columns = st.columns(4)
+        columns[0].metric("Duration", f"{stats['seconds'] / 60:.1f} min")
+        columns[1].metric("Speech in clip", f"{speech:.0f}%" if np.isfinite(speech) else "n/a")
+        columns[2].metric("SNR", f"{snr:.1f} dB" if np.isfinite(snr) else "n/a")
+        columns[3].metric("Clipped samples", f"{stats['clipping'] * 100:.2f}%")
+        problems = []
+        if not PASSAGE_SECONDS[0] <= stats["seconds"] <= PASSAGE_SECONDS[1]:
+            problems.append(f"The passage is {stats['seconds'] / 60:.1f} minutes; record 2-5 minutes.")
+        if np.isfinite(snr) and snr < PASSAGE_MIN_SNR_DB:
+            problems.append(f"SNR is below {PASSAGE_MIN_SNR_DB:.0f} dB; background noise can carry into the clone.")
+        if stats["clipping"] >= PASSAGE_MAX_CLIPPING:
+            problems.append("The recording may be clipped; lower the microphone level and record it again.")
+        if stats["error"]:
+            st.caption(f"SNR could not be measured: {stats['error']}")
+
+        text_file = corpus.clone_dir(speaker) / "passage.txt"
+        grid = corpus.textgrid(nat.CLONE_REF, speaker, "passage")
+        if not grid.is_file() or not text_file.is_file():
+            st.caption("MFA has not aligned this passage yet. Run MFA with the cloned voice to see alignment quality.")
+        else:
+            aligned = _passage_alignment(corpus, speaker, stats["seconds"], text_file.read_text(encoding="utf-8"))
+            counts, units = aligned["counts"], max(aligned["units"], 1)
+            flagged = sum(count for issue, count in counts.items() if issue)
+            columns = st.columns(4)
+            columns[0].metric("Transcript words aligned", f"{aligned['matched']} / {aligned['expected']}")
+            columns[1].metric("Unknown (OOV) units", counts.get("oov", 0))
+            columns[2].metric("Too short or long", counts.get("short", 0) + counts.get("long", 0))
+            columns[3].metric("Squeezed units", f"{100 * counts.get('squeezed', 0) / units:.1f}%")
+            if aligned["matched"] < aligned["expected"]:
+                problems.append("Some transcript words were not aligned; check that passage.txt matches the audio.")
+            if 100 * flagged / units > PASSAGE_MAX_BAD_PCT:
+                problems.append(f"{flagged} of {aligned['units']} word groups have alignment problems; "
+                                "check the transcript and recording.")
+            if flagged:
+                with st.expander(f"Word groups with alignment problems ({flagged})"):
+                    st.dataframe(aligned["table"][aligned["table"].issue != ""], hide_index=True, width="stretch")
+        for problem in problems:
+            st.warning(problem)
+        if not problems and grid.is_file():
+            st.success("No passage problems found by these checks.")
+
+        prompt_audio, prompt_text = corpus.clone_dir(speaker) / "prompt.wav", corpus.clone_dir(speaker) / "prompt.txt"
+        if prompt_audio.is_file() and prompt_text.is_file():
+            y, sr = nat._load_mono(prompt_audio)
+            st.markdown(f"**Selected IndicF5 prompt** ({len(y) / sr:.1f} s)")
+            st.text(prompt_text.read_text(encoding="utf-8"))
+            st.audio(y, sample_rate=sr)
+            st.caption("IndicF5 clones from this prompt only. XTTS-v2 uses the whole passage.")
+        else:
+            st.caption("The IndicF5 prompt is cut from the aligned passage when the IndicF5 clone is first generated.")
+
+
+def _render_step3(corpus: nat.Corpus, shared) -> None:
+    st.markdown("### 3 · MFA word durations")
+    st.caption("Sentences are split once into train / dev / test (70 / 15 / 15) and never changed. MFA then "
+               "times every word in your recording and in the machine version; diff = human − machine.")
+    recordings, passage, unmatched = _shared_recordings(shared)
+    if unmatched:
+        st.warning("No transcript for: " + ", ".join(unmatched[:10]))
+    existing = corpus.speakers() if corpus.stimuli_csv.is_file() else []
+    left, right = st.columns([1, 2])
+    speaker = left.text_input("Speaker ID", value=existing[0] if existing else "S01", key="nat_speaker").strip()
+    label = "Save uploads to the corpus" if existing else "Create the train/dev/test split from the uploads"
+    if right.button(label, disabled=not (recordings or passage), key="nat_import", width="stretch"):
+        try:
+            counts = _import_uploads(corpus, speaker, recordings, passage)
+            st.success(f"Saved {counts['stimuli']} recording(s) and {counts['passages']} cloning passage(s).")
+        except Exception as exc:
+            st.error(f"{type(exc).__name__}: {exc}")
+    if not corpus.stimuli_csv.is_file():
+        st.info("Upload at least three recordings with transcripts in step 1, then create the split.")
+        return
+    split_counts = pd.Series(corpus.splits()).value_counts().reindex(nat.SPLITS, fill_value=0)
+    st.caption("Split: " + " · ".join(f"{name} {count}" for name, count in split_counts.items()))
+    blocked = False
+    for issue in nat.validate_corpus(corpus):
+        if issue["level"] == "error":
+            st.error(issue["message"])
+            blocked = True
+
+    has_passage = _has_passage(corpus)
+    left, right = st.columns(2)
+    clone_system = left.selectbox("Cloning model", list(nat.CLONE_SYSTEMS), key="nat_clone_system",
+                                  format_func={"clone-indicf5": "IndicF5 (Hindi)", "clone-xtts": "XTTS-v2"}.get)
+    consent = right.checkbox("Every speaker gave permission to clone their voice", key="nat_clone_consent")
+    can_clone = has_passage and consent and not blocked
+    voices = {clone_system: "Your cloned voice (recommended)", BASELINE: "Generic MMS voice"}
+    if "nat_voice" in st.session_state and st.session_state["nat_voice"] not in voices:
+        st.session_state.pop("nat_voice")  # cloning model changed
+    voice = st.radio("Machine voice", list(voices), format_func=voices.get, horizontal=True, key="nat_voice",
+                     index=0 if has_passage else 1,
+                     help="The clone copies your voice from the separate passage only, so the diff measures "
+                          "timing rather than a different voice.")
+    if voice in nat.CLONE_SYSTEMS and not has_passage:
+        st.caption("Cloning needs the passage: add it in step 1 and click Save uploads above.")
+    if st.button("Run MFA: generate machine speech → align both → compute diff", type="primary",
+                 key="nat_run_base", width="stretch", disabled=voice in nat.CLONE_SYSTEMS and not can_clone):
+        _run("Word durations", lambda log: _make_voice(corpus, voice, log))
+    _show_pairs(corpus, voice)
+    have = _usable(corpus, voice)
+    if any(have.values()):
+        st.caption(f"Usable sentences for {voice}: train {have['train']} · dev {have['dev']} · "
+                   f"test {have['test']} ({have['train_words']} train words). Step 4 needs at least "
+                   "5 train and 2 dev sentences; 30+ sentences give meaningful results.")
+        dropped = _dropped(corpus, voice)
+        if not dropped.empty:
+            st.markdown(f"**{len(dropped)} recorded sentence(s) dropped** (one bad word drops the whole sentence)")
+            st.dataframe(dropped, hide_index=True, width="stretch")
+    with st.popover("Start a new corpus"):
+        st.caption("The split is locked once made, so more sentences need a new corpus. The current one is "
+                   f"renamed to {corpus.root.name}_old_<time>; nothing is deleted.")
+        if st.button("Set this corpus aside and start again", key="nat_new_corpus", type="primary"):
+            try:
+                st.success(f"Moved to {_start_new_corpus(corpus)}. Upload the new sentences in step 1.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"{type(exc).__name__}: {exc}")
+    if corpus.pairs_csv.is_file():
+        st.download_button("Download pairs.csv", corpus.pairs_csv.read_bytes(), "pairs.csv", "text/csv",
+                           key="nat_dl_pairs")
+    if st.toggle("Check the cloning passage", key="nat_passage_check"):
+        _render_passage_check(corpus)
+    if st.toggle("Check the alignment of one sentence", key="nat_insp_on"):
+        _render_inspector(corpus)
+
+
+def _render_step4(corpus: nat.Corpus) -> None:
+    st.markdown("### 4 · Feed the diff back")
+    st.caption("Each method learns from train sentences, picks its settings on dev, and never sees test. "
+               "If a voice from step 3 is missing, it is generated and aligned first.")
+    started = bool(_systems_with_pairs(corpus, "train"))
+    clone_system = st.session_state.get("nat_clone_system", nat.CLONE_SYSTEMS[0])
+    can_clone = (_has_passage(corpus) and st.session_state.get("nat_clone_consent", False)
+                 and not nat.has_errors(nat.validate_corpus(corpus)))
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Fine-tune MMS (generic voice).** The diff gives the human word lengths that train "
+                    "MMS's duration predictor.")
+        ft_gap = _shortfall(corpus, BASELINE, "finetune") if BASELINE in _systems_with_pairs(corpus) else ""
+        if st.button("Fine-tune MMS timing", type="primary", disabled=not started or bool(ft_gap),
+                     key="nat_run_ft", width="stretch"):
+            def run_ft(log):
+                import mms_finetune
+                _make_voice(corpus, BASELINE, log)
+                mms_finetune.fine_tune_duration_predictor(corpus, device=_device(), log=log)
+                nat.generate(corpus, FINE_TUNED, device=_device(), force=True, log=log)
+                return _align_and_rebuild(corpus, [FINE_TUNED], log)
+            _run("Fine-tuning", run_ft)
+        if ft_gap:
+            st.caption(ft_gap)
+    with right:
+        st.markdown("**Correct the cloned voice.** The cloner has no trainable word timing, so the diff trains "
+                    "a correction that stretches each word to the human length.")
+        cl_gap = _shortfall(corpus, clone_system, "correct") if clone_system in _systems_with_pairs(corpus) else ""
+        if st.button("Correct clone timing", type="primary", disabled=not (started and can_clone) or bool(cl_gap),
+                     key="nat_run_clone", width="stretch"):
+            def run_clone(log):
+                _make_voice(corpus, clone_system, log)
+                model, _ = nat.train_duration_model(nat.load_pairs(corpus, clone_system))
+                model.save(corpus.model_path(clone_system), {"system": clone_system, "word_model": model.word_kind,
+                                                             "pause_model": model.pause_kind, **model.trained_on})
+                log(f"correction chosen on dev: word={model.word_kind}, pause={model.pause_kind}")
+                if not model.trained_on.get("beats_no_correction_on_dev", True):
+                    log("No correction beat the clone's own timing on dev, so the audio is left unchanged.")
+                nat.correct_system(corpus, clone_system, log=log)
+                return _align_and_rebuild(corpus, [f"{clone_system}+dur"], log)
+            _run("Clone timing correction", run_clone)
+        if cl_gap:
+            st.caption(cl_gap)
+        elif not can_clone:
+            st.caption("Needs the cloning passage and the permission tick in step 3.")
+    if not started:
+        st.caption("Run step 3 first.")
+
+
+def _render_step5(corpus: nat.Corpus) -> None:
+    st.markdown("### 5 · Evaluate on the test split")
+    valid = sorted(_systems_with_pairs(corpus, "test"))
+    if not valid:
+        st.caption("Run step 3 first.")
+        return
+    report_tab, listen_tab, votes_tab = st.tabs(["Report", "Listening test", "Listening results"])
+    with report_tab:
+        chosen = st.multiselect("Systems to score", valid, default=valid, key="nat_eval_systems")
+        voice = st.toggle("Include speaker similarity, UTMOS and deepfake score (downloads models)", value=True,
+                          key="nat_eval_acoustic")
+        if st.button("Evaluate", type="primary", disabled=not chosen, key="nat_eval", width="stretch"):
+            _run("Evaluating", lambda log: nat.evaluate(corpus, chosen, "test", acoustic=voice, log=log))
+        path = corpus.root / "eval" / "report_test.csv"
+        if path.is_file():
+            report = pd.read_csv(path)
+            shown = report[[c for c in REPORT_COLUMNS if c in report.columns]].rename(columns=REPORT_COLUMNS)
+            st.dataframe(shown, hide_index=True, width="stretch")
+            st.altair_chart(alt.Chart(shown).mark_bar().encode(
+                x=alt.X("word timing error (ms):Q"), y=alt.Y("system:N", sort="x", title=None)), width="stretch")
+            st.caption("Lower timing error and higher rhythm match = closer to the human. Deepfake score near 0 "
+                       "means the detector thinks it sounds human.")
+            st.download_button("Download full report", path.read_bytes(), path.name, "text/csv", key="nat_dl_report")
+    with listen_tab:
+        cloned = [s for s in valid if s.startswith("clone-") and not s.endswith("+oracle")]
+        kit = st.multiselect("Systems in the listening test", [s for s in valid if not s.endswith("+oracle")],
+                             default=cloned or valid, key="nat_kit_systems",
+                             help="Cloned voices by default: with a generic voice, listeners find the real "
+                                  "person by the voice alone, which says nothing about timing.")
+        if st.button("Build listening test", disabled=not kit, key="nat_kit", width="stretch"):
+            _run("Listening test", lambda log: log(f"{len(nat.build_listening_test(corpus, kit))} trials"))
+        _render_listening(corpus)
+    with votes_tab:
         _render_listening_results(corpus)
+
+
+def render_naturalness_mode(shared=None) -> None:
+    corpus = nat.Corpus(nat.DEFAULT_ROOT)
+    _render_step3(corpus, shared)
+    if not corpus.stimuli_csv.is_file():
+        return
+    _render_step4(corpus)
+    _render_step5(corpus)

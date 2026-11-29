@@ -46,6 +46,9 @@ COPY requirements-clone.txt setup_clone_env.sh /opt/clone-setup/
 RUN bash /opt/clone-setup/setup_clone_env.sh /opt/clone-env
 ENV VOICE_CLONE_PYTHON=/opt/clone-env/bin/python
 
+ENV TORCH_HOME=/home/appuser/.cache/torch
+RUN /opt/app-env/bin/python -c "import torch; torch.hub.load('tarepan/SpeechMOS:v1.2.0', 'utmos22_strong', trust_repo=True)"
+
 RUN /opt/mfa/bin/mfa server init
 
 EXPOSE 7860
