@@ -7,7 +7,7 @@
 | `tara` | Trelis/tara (Whisper large-v3, Hinglish) | ASR | hi, hi-en | In the app (transformers) |
 | `qwen3-asr` | Qwen/Qwen3-ASR-1.7B | ASR | hi, hi-en | Worker (`QWEN_ASR_PYTHON`) |
 | `srota` | Surajgameramp/srota (Qwen3-ASR-0.6B, Hinglish) | ASR | hi, hi-en | Worker (`QWEN_ASR_PYTHON`) |
-| `omnilingual-asr` | Meta Omnilingual ASR (`omniASR_LLM_3B`) | ASR | hi, hi-en, sa | Worker (`OMNI_ASR_PYTHON`) |
+| `omnilingual-asr` | Meta Omnilingual ASR (`omniASR_LLM_3B`; `omniASR_LLM_1B` on T4) | ASR | hi, hi-en, sa | Worker (`OMNI_ASR_PYTHON`) |
 | `indic-parler-tts` | ai4bharat/indic-parler-tts | TTS | hi, hi-en, sa | Worker (`PARLER_TTS_PYTHON`) |
 | `indicf5-tts` | ai4bharat/IndicF5 with one fixed reference voice | TTS | hi, hi-en | Worker (`VOICE_CLONE_PYTHON`) |
 
@@ -70,7 +70,7 @@ export INDICWHISPER_SA_MODEL=/models/indicwhisper/sanskrit
 | `TARA_MODEL_ID`, `TARA_REVISION` | `Trelis/tara`, unpinned |
 | `QWEN3_ASR_MODEL_ID`, `QWEN3_ASR_REVISION` | `Qwen/Qwen3-ASR-1.7B`, unpinned |
 | `SROTA_MODEL_ID`, `SROTA_REVISION` | `Surajgameramp/srota`, unpinned |
-| `OMNI_ASR_MODEL_CARD` | `omniASR_LLM_3B` (use `omniASR_LLM_7B` on a GPU with 24 GB or more) |
+| `OMNI_ASR_MODEL_CARD` | chosen from the GPU: `omniASR_LLM_3B` where bfloat16 works (L4, A10, A100), `omniASR_LLM_1B` on GPUs without it (T4), because 3B in float32 does not fit beside other models on 16 GB. Set it to force a size, e.g. `omniASR_LLM_7B` on 24 GB or more. The app log line "Worker omnilingual-asr loaded: …" says which one ran; report it in the paper. |
 | `PARLER_MODEL_ID`, `PARLER_REVISION` | `ai4bharat/indic-parler-tts`, unpinned |
 
 **Before reported runs**, pin every revision (set the `*_REVISION` variables to a commit hash) and

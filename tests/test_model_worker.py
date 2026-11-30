@@ -112,4 +112,55 @@ def test_make_room_on_gpu_frees_others_only_when_needed():
     assert "indic-conformer-ctc" not in out
     assert set(out) == {"koyal", "maya2-native", "omnilingual-asr"} == set(released)
     assert research._needed_gb("indic-conformer-rnnt") == 0.0
-    assert research._needed_gb("omnilingual-asr") == 11.0
+    assert research._needed_gb("omnilingual-asr") == 7.0
+    assert research._needed_gb("sravaani") == 3.0 and research._needed_gb("maya2-native") == 9.2
+
+
+def test_step_retries_once_after_cuda_oom():
+    import research
+
+    assert research._is_cuda_oom(RuntimeError("CUDA out of memory. Tried to allocate 24.00 MiB"))
+    assert research._is_cuda_oom(RuntimeError("qwen3-asr worker error: OutOfMemoryError: ..."))
+    assert not research._is_cuda_oom(ValueError("bad audio"))
+    with patch.object(research, "_LOADED", {"koyal"}), \
+            patch.object(research, "release", lambda key: None), \
+            patch.object(model_worker, "live_engines", lambda: ["omnilingual-asr"]), \
+            patch.object(model_worker, "close_worker", lambda engine: None), \
+            patch.object(research, "_gpu_free_gb", lambda: 14.0), \
+            patch.object(research.torch.cuda, "is_available", lambda: False):
+        # force=True releases everything even when the free-memory check alone would not.
+        assert set(research.make_room_on_gpu(None, force=True)) == {"koyal", "omnilingual-asr"}
+        assert research.make_room_on_gpu(None) == []
+
+
+def test_failed_subprocess_load_stops_the_worker(monkeypatch):
+    """A worker whose model fails to load must not keep running (it would hold GPU memory)."""
+    import sys as _sys
+
+    monkeypatch.setenv("QWEN_ASR_PYTHON", _sys.executable)  # qwen_asr is not installed here: load fails
+    closed = []
+    original_close = model_worker._SubprocessWorker.close
+
+    def tracking_close(self):
+        closed.append(self.proc)
+        original_close(self)
+
+    with patch.object(model_worker._SubprocessWorker, "close", tracking_close):
+        try:
+            model_worker.get_worker("qwen3-asr", "cpu")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected the load to fail")
+    assert len(closed) == 1 and closed[0].poll() is not None  # the process has exited
+    assert "qwen3-asr" not in model_worker.live_engines()
+
+
+def test_omnilingual_card_depends_on_gpu(monkeypatch):
+    monkeypatch.setattr(model_worker, "OMNI_ASR_MODEL_CARD", "")
+    monkeypatch.setattr(model_worker, "_bf16_supported", lambda: False)
+    assert model_worker.omni_model_card("cuda:0") == "omniASR_LLM_1B"   # T4
+    monkeypatch.setattr(model_worker, "_bf16_supported", lambda: True)
+    assert model_worker.omni_model_card("cuda:0") == "omniASR_LLM_3B"   # L4 / A10 / A100
+    monkeypatch.setattr(model_worker, "OMNI_ASR_MODEL_CARD", "omniASR_LLM_7B")
+    assert model_worker.omni_model_card("cuda:0") == "omniASR_LLM_7B"   # explicit choice wins

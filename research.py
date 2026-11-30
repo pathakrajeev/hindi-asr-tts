@@ -105,7 +105,7 @@ ASR_ENGINES = {
     "tara": {"label": "Tara (Whisper large-v3, Hinglish)", "memory": "~3.5 GB", "heavy": True},
     "qwen3-asr": {"label": "Qwen3-ASR 1.7B", "memory": "~4 GB", "heavy": True},
     "srota": {"label": "Srota (Qwen3-ASR 0.6B, Hinglish)", "memory": "~1.5 GB", "heavy": True},
-    "omnilingual-asr": {"label": "Meta Omnilingual ASR (LLM 3B)", "memory": "~11 GB on T4 (float32), ~7 GB bfloat16", "heavy": True},
+    "omnilingual-asr": {"label": "Meta Omnilingual ASR (LLM 3B; 1B on T4)", "memory": "~5 GB (1B, T4) / ~7 GB (3B)", "heavy": True},
 }
 TTS_ENGINES = {
     "bulbul-v3": {"label": "Sarvam Bulbul v3", "memory": "API", "heavy": False},
@@ -401,7 +401,10 @@ def _worker_loader(engine: str):
     """Loader for a model_worker backend: starts the worker and loads the model, so the timed
     load step covers it. clear() stops the worker (used by release())."""
     def load(device: str = "cpu"):
-        return model_worker.get_worker(engine, device, _worker_config(engine))
+        worker = model_worker.get_worker(engine, device, _worker_config(engine))
+        if getattr(worker, "detail", ""):
+            logger.info("Worker %s loaded: %s", engine, worker.detail)  # e.g. which Omnilingual size
+        return worker
 
     load.clear = lambda: model_worker.close_worker(engine)
     load.__name__ = f"load_{engine.replace('-', '_')}"
@@ -462,8 +465,10 @@ def _needed_gb(key: str) -> float:
     label = str(engines.get(key, {}).get("memory", ""))
     if "shares" in label:
         return 0.0
-    match = re.search(r"(\d+(?:\.\d+)?)\s*GB", label)
-    return float(match.group(1)) if match else 4.0
+    # Every "<number> GB" in the label ("~2–3 GB" gives 3; "~5 GB (1B, T4) / ~7 GB (3B)" gives 5 and 7):
+    # plan for the largest.
+    sizes = [float(n) for n in re.findall(r"(\d+(?:\.\d+)?)\s*GB", label)]
+    return max(sizes) if sizes else 4.0
 
 
 def _gpu_free_gb() -> float | None:
@@ -476,13 +481,21 @@ def _gpu_free_gb() -> float | None:
     return free / 1024**3
 
 
-def make_room_on_gpu(key: str) -> list[str]:
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """CUDA out-of-memory in this process, or reported by a model worker process."""
+    out_of_memory = getattr(torch.cuda, "OutOfMemoryError", ())
+    return (bool(out_of_memory) and isinstance(exc, out_of_memory)) or "CUDA out of memory" in str(exc) \
+        or "OutOfMemoryError" in str(exc)
+
+
+def make_room_on_gpu(key: str | None, force: bool = False) -> list[str]:
     """Before loading `key` on the GPU: if free VRAM (device-wide, so it includes worker processes)
     is below what the model needs, release every other loaded model and worker. Returns the keys
-    released. Models are kept when they fit, so e.g. Maya can stay loaded across batch files."""
+    released. Models are kept when they fit, so e.g. Maya can stay loaded across batch files.
+    force=True (after an out-of-memory error) releases everything except `key` regardless."""
     free = _gpu_free_gb()
-    needed = _needed_gb(key) + GPU_MARGIN_GB
-    if free is None or free >= needed:
+    needed = (_needed_gb(key) if key else 0.0) + GPU_MARGIN_GB
+    if not force and (free is None or free >= needed):
         return []
     target = RELEASERS.get(key)
     released = []
@@ -508,7 +521,10 @@ def release(key: str) -> None:
             if key not in _LOADED:  # calling the loader would load Maya just to close it
                 loader.clear()
                 return
-            loader("cuda:0").close()
+            try:
+                loader("cuda:0").close()
+            except Exception:  # releasing must never fail a run; the cache is cleared below anyway
+                logger.exception("Closing Maya 2 Native failed; clearing its cache")
         loader.clear()
         for other, other_loader in RELEASERS.items():
             if other_loader is loader:
@@ -1101,7 +1117,17 @@ def run_research(audio, sr, reference_text, options, status) -> dict:
             _container_memory_mb(),
         )
         try:
-            value = fn(*args)
+            try:
+                value = fn(*args)
+            except Exception as exc:
+                # Safety net for GPU memory used outside the tracked load steps (UTMOS, the deepfake
+                # detector, inference peaks): free every other model and worker, then retry once.
+                if not (device.startswith("cuda") and _is_cuda_oom(exc)):
+                    raise
+                released = make_room_on_gpu(None, force=True)
+                log.append({"Step": f"Out of GPU memory in '{name}'", "Status": "retry", "Seconds": 0.0,
+                            "Detail": "Released " + (", ".join(released) or "nothing") + "; retrying once."})
+                value = fn(*args)
             elapsed = time.perf_counter() - started
             log.append({"Step": name, "Status": "ok", "Seconds": elapsed, "Detail": ""})
             logger.info(

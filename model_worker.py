@@ -36,7 +36,18 @@ QWEN3_ASR_MODEL_ID = os.getenv("QWEN3_ASR_MODEL_ID", "Qwen/Qwen3-ASR-1.7B")
 QWEN3_ASR_REVISION = os.getenv("QWEN3_ASR_REVISION") or None  # TODO pin before reported runs
 SROTA_MODEL_ID = os.getenv("SROTA_MODEL_ID", "Surajgameramp/srota")
 SROTA_REVISION = os.getenv("SROTA_REVISION") or None  # TODO pin before reported runs
-OMNI_ASR_MODEL_CARD = os.getenv("OMNI_ASR_MODEL_CARD", "omniASR_LLM_3B")
+OMNI_ASR_MODEL_CARD = os.getenv("OMNI_ASR_MODEL_CARD", "")  # empty = choose from the GPU (omni_model_card)
+
+
+def omni_model_card(device: str) -> str:
+    """OMNI_ASR_MODEL_CARD if set. Otherwise the 3B model where it fits in bfloat16, and the 1B model
+    on GPUs without bfloat16 (T4): 3B in float32 needs ~12 GB of weights alone, which a 16 GB T4
+    cannot hold beside anything else. Report the card you used in the paper."""
+    if OMNI_ASR_MODEL_CARD:
+        return OMNI_ASR_MODEL_CARD
+    if device.startswith("cuda") and not _bf16_supported():
+        return "omniASR_LLM_1B"
+    return "omniASR_LLM_3B"
 PARLER_MODEL_ID = os.getenv("PARLER_MODEL_ID", "ai4bharat/indic-parler-tts")
 PARLER_REVISION = os.getenv("PARLER_REVISION") or None  # TODO pin before reported runs
 INDICF5_MODEL_ID = "ai4bharat/IndicF5"
@@ -144,17 +155,22 @@ class _OmniASR:
 
         import torch
 
-        kwargs = {"model_card": OMNI_ASR_MODEL_CARD}
+        card = omni_model_card(device)
+        kwargs = {"model_card": card}
         if device:
             kwargs["device"] = device
+        dtype = "bfloat16"
         if device.startswith("cuda") and not _bf16_supported():
             # The pipeline defaults to bfloat16, which GPUs such as the T4 lack; float32 is the
             # numerically safe choice for an LLM decoder (float16 can overflow).
             kwargs["dtype"] = torch.float32
+            dtype = "float32"
         try:
             self.pipeline = ASRInferencePipeline(**kwargs)
         except TypeError:  # releases without the device/dtype arguments pick them themselves
-            self.pipeline = ASRInferencePipeline(model_card=OMNI_ASR_MODEL_CARD)
+            self.pipeline = ASRInferencePipeline(model_card=card)
+            dtype = "pipeline default"
+        self.detail = f"{card}, {dtype}"
 
     def transcribe(self, paths: list[str], language: str) -> list[str]:
         code = OMNI_LANGUAGE.get(language, "hin_Deva")
@@ -249,7 +265,8 @@ def _handle(state: dict, request: dict) -> dict:
     started = time.perf_counter()
     if op == "load":
         state["backend"] = load_backend(request["engine"], request.get("device"), request.get("config"))
-        return {"ok": True, "seconds": time.perf_counter() - started}
+        return {"ok": True, "seconds": time.perf_counter() - started,
+                "detail": getattr(state["backend"], "detail", "")}
     backend = state.get("backend")
     if backend is None:
         raise RuntimeError("No model loaded; send a load request first.")
@@ -295,7 +312,8 @@ class _InProcessWorker:
         self.engine = engine
         self.state: dict = {}
         try:
-            _handle(self.state, {"op": "load", "engine": engine, "device": device, "config": config})
+            response = _handle(self.state, {"op": "load", "engine": engine, "device": device, "config": config})
+            self.detail = response.get("detail", "")
         except ImportError as exc:
             info = BACKENDS[engine]
             raise RuntimeError(
@@ -322,7 +340,15 @@ class _SubprocessWorker:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
             text=True, encoding="utf-8", errors="replace",
         )
-        self.request({"op": "load", "engine": engine, "device": device, "config": config or {}})
+        try:
+            response = self.request({"op": "load", "engine": engine, "device": device, "config": config or {}})
+        except BaseException:
+            # A failed load never reaches the worker registry, so nothing else could stop this
+            # process: it would keep its partly loaded model on the GPU (an orphaned worker held
+            # 10.9 GB on a T4 after an out-of-memory load and made the next model fail).
+            self.close()
+            raise
+        self.detail = response.get("detail", "")
 
     def _log_tail(self, lines: int = 30) -> str:
         try:

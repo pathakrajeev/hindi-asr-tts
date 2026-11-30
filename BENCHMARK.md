@@ -38,6 +38,40 @@ docker run --gpus all -it --rm -e HF_TOKEN -e SARVAM_API_KEY \
 
 The commands below are run inside that container, from `/app`.
 
+### Or on the Space with Dev Mode
+
+Dev Mode gives you a terminal inside the running Space, so you can use the Space's GPU and its
+installed models. It needs a PRO, Team or Enterprise plan.
+
+1. **Persistent storage:** in the Space settings, attach persistent storage. Files outside `/data`
+   are lost when the Space restarts or sleeps, so put the data and results there. About 3 GB of
+   downloads plus the exported clips fits in the smallest tier.
+2. **Sleep time:** set it longer than the run, or the Space may sleep in the middle of it.
+3. **SSH key:** add your computer's public SSH key at huggingface.co/settings/keys.
+4. **Enable Dev Mode** in the Space settings, then connect from your computer:
+   ```bash
+   hf spaces ssh <username>/<space-name>
+   ```
+   This uses the `hf` command from the `huggingface_hub` package. Alternatively, use VS Code's
+   Remote - SSH extension with the address shown in the Dev Mode panel.
+5. **Start tmux** inside the Space, then run the commands below with `/data/bench` and
+   `/data/results` as the folders:
+   ```bash
+   tmux new -s bench
+   cd /app
+   ```
+   Detach with `Ctrl+B` then `D`. Reconnect later and run `tmux attach -t bench`.
+
+`HF_TOKEN` and `SARVAM_API_KEY` are already set inside the Space from its secrets.
+
+**Don't use the web app during a run.** The app and the benchmark share the same GPU, and neither
+can free the other's models. If the app has models loaded, press **Refresh** in the Dev Mode panel
+to restart it before you start. The app restarts in a separate process, so this doesn't affect a
+running benchmark.
+
+To copy results to your computer, use `scp` with the same SSH address, or download them through
+VS Code.
+
 ## 1. Export the data
 
 ```bash

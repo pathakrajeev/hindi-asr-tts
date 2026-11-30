@@ -40,7 +40,7 @@ It does three things:
 | ASR | Tara (Whisper large-v3, Hinglish) | local, ~3.5 GB | |
 | ASR | Qwen3-ASR 1.7B | worker environment, ~4 GB | `QWEN_ASR_PYTHON` |
 | ASR | Srota (Qwen3-ASR 0.6B, Hinglish) | worker environment, ~1.5 GB | `QWEN_ASR_PYTHON` |
-| ASR | Meta Omnilingual ASR (LLM 3B) | worker environment, Linux only, ~8 GB | `OMNI_ASR_PYTHON` |
+| ASR | Meta Omnilingual ASR (LLM 3B; 1B on T4) | worker environment, Linux only, ~5–7 GB | `OMNI_ASR_PYTHON` |
 | TTS | Sarvam Bulbul v3 | API | `SARVAM_API_KEY` |
 | TTS | Maya 2 Native | local, Linux + CUDA 12.8, ~9.2 GB VRAM peak | see [MAYA_LOCAL_SETUP.md](MAYA_LOCAL_SETUP.md) |
 | TTS | Meta MMS-TTS Hindi | local, ~0.15 GB | licence CC-BY-NC 4.0 |

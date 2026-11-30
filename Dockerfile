@@ -21,6 +21,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler \
     ffmpeg \
     libsndfile1 \
+    # Spaces Dev Mode needs bash, curl, wget, procps, git and git-lfs; tmux keeps long benchmark
+    # runs alive when the SSH connection drops (BENCHMARK.md).
+    curl \
+    wget \
+    procps \
+    git-lfs \
+    tmux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mamba create -y -p /opt/mfa -c conda-forge python=3.11 montreal-forced-aligner \
