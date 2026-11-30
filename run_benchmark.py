@@ -239,7 +239,7 @@ def summarize(out: Path) -> None:
     summaries, pairs_out, by_source, excluded = [], [], [], []
     if not asr.empty:
         asr.to_csv(out / "asr_rows.csv", index=False)
-        scored = asr[asr.status != "unsupported"].copy()
+        scored = asr[~asr.status.isin(["unsupported", "not configured"])].copy()
         for column in ("errors_norm", "errors_script_tolerant", "reference_words_norm", "char_errors_norm",
                        "reference_chars_norm"):
             if column in scored:

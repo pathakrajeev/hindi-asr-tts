@@ -5,4 +5,8 @@ torch==2.8.0
 torchaudio==2.8.0
 parler-tts @ git+https://github.com/huggingface/parler-tts.git@d108732cd57788ec86bc857d99a6cabd66663d68
 transformers==4.46.1
+# parler-tts and descript-audiotools keep protobuf below 5 (4.25.9 is resolved), but sentencepiece 0.2.1+
+# ships protobuf code that imports google.protobuf.runtime_version (protobuf >= 5.26 only), so loading
+# the tokenizer failed: "cannot import name 'runtime_version' from 'google.protobuf'". 0.2.0 works with 4.25.
+sentencepiece==0.2.0
 soundfile

@@ -8,7 +8,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "$NAME" in
   qwen)   PY=3.12; VAR=QWEN_ASR_PYTHON;   CHECK="import qwen_asr" ;;
   omni)   PY=3.11; VAR=OMNI_ASR_PYTHON;   CHECK="from omnilingual_asr.models.inference.pipeline import ASRInferencePipeline" ;;
-  parler) PY=3.11; VAR=PARLER_TTS_PYTHON; CHECK="import parler_tts" ;;
+  # The checks import what the model load needs, so a broken environment fails the build, not the app.
+  parler) PY=3.11; VAR=PARLER_TTS_PYTHON; CHECK="import parler_tts; from sentencepiece import sentencepiece_model_pb2; from transformers import AutoTokenizer" ;;
   *) echo "unknown worker environment: $NAME (use qwen, omni or parler)" >&2; exit 2 ;;
 esac
 command -v uv >/dev/null 2>&1 || pip install --no-cache-dir uv

@@ -226,7 +226,7 @@ def _render_corpus_summary(scores: pd.DataFrame) -> None:
     include_unknown = st.toggle(
         "Include files whose reference provenance is 'unknown'", value=True, key="batch_include_unknown",
         help="Turn off for thesis headline numbers once each file's provenance is set.")
-    frame = scores[scores.status != "unsupported"].copy()
+    frame = scores[~scores.status.isin(["unsupported", "not configured"])].copy()
     if not include_unknown:
         frame = frame[frame.provenance != "unknown"]
     if frame.empty:

@@ -36,7 +36,7 @@ It does three things:
 | ASR | Whisper Large-v3-Turbo | local, ~3.2 GB | |
 | ASR | IndicConformer 600M (CTC and RNNT) | local, ~2.5 GB | |
 | ASR | SraVaani-1.0 | local, ~2–3 GB | |
-| ASR | IndicWhisper Hindi / Sanskrit | local, ~1.5 GB each | checkpoints from AI4Bharat Vistaar; `INDICWHISPER_HI_MODEL`, `INDICWHISPER_SA_MODEL` |
+| ASR | IndicWhisper Hindi / Sanskrit (medium) | local, ~1.5 GB each | downloaded from AI4Bharat Vistaar on first use |
 | ASR | Tara (Whisper large-v3, Hinglish) | local, ~3.5 GB | |
 | ASR | Qwen3-ASR 1.7B | worker environment, ~4 GB | `QWEN_ASR_PYTHON` |
 | ASR | Srota (Qwen3-ASR 0.6B, Hinglish) | worker environment, ~1.5 GB | `QWEN_ASR_PYTHON` |

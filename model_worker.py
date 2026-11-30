@@ -376,7 +376,7 @@ class _SubprocessWorker:
             if response.get("import_error"):
                 info = BACKENDS[self.engine]
                 hint = f" Install it in {self.python}: {info['install']}."
-            raise RuntimeError(f"{self.engine} worker error: {response.get('error')}.{hint}")
+            raise RuntimeError(f"{self.engine} worker error: {str(response.get('error')).rstrip('.')}.{hint}")
         return response
 
     def close(self) -> None:

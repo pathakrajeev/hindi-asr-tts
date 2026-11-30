@@ -26,6 +26,7 @@ import soundfile as sf
 import streamlit as st
 import torch
 
+import indicwhisper
 import model_worker
 from speech_core import (
     LANGUAGES,
@@ -100,8 +101,8 @@ ASR_ENGINES = {
     "indic-conformer-ctc": {"label": "IndicConformer 600M (CTC)", "memory": "~2.5 GB", "heavy": True},
     "indic-conformer-rnnt": {"label": "IndicConformer 600M (RNNT)", "memory": "shares CTC model", "heavy": True},
     "sravaani": {"label": "SraVaani-1.0", "memory": "~2–3 GB", "heavy": True},
-    "indicwhisper-hi": {"label": "IndicWhisper Hindi", "memory": "~1.5 GB", "heavy": True},
-    "indicwhisper-sa": {"label": "IndicWhisper Sanskrit", "memory": "~1.5 GB", "heavy": True},
+    "indicwhisper-hi": {"label": "IndicWhisper Hindi (medium)", "memory": "~1.5 GB; 1.5 GB download on first use", "heavy": True},
+    "indicwhisper-sa": {"label": "IndicWhisper Sanskrit (medium)", "memory": "~1.5 GB; 1.4 GB download on first use", "heavy": True},
     "tara": {"label": "Tara (Whisper large-v3, Hinglish)", "memory": "~3.5 GB", "heavy": True},
     "qwen3-asr": {"label": "Qwen3-ASR 1.7B", "memory": "~4 GB", "heavy": True},
     "srota": {"label": "Srota (Qwen3-ASR 0.6B, Hinglish)", "memory": "~1.5 GB", "heavy": True},
@@ -145,8 +146,8 @@ _SUPPORT = {
                     "sa": (False, "No validated Sanskrit MMS checkpoint configured.")},
     "indicwhisper-hi": {"hi": (True, ""), "hi-en": (True, "Hindi checkpoint on code-mixed speech."),
                         "sa": (False, "Use the IndicWhisper Sanskrit checkpoint for Sanskrit.")},
-    "indicwhisper-sa": {"hi": (False, "Sanskrit checkpoint; use IndicWhisper Hindi."),
-                        "hi-en": (False, "Sanskrit checkpoint; use IndicWhisper Hindi."),
+    "indicwhisper-sa": {"hi": (False, "Sanskrit-only checkpoint, so it is not run on Hindi audio."),
+                        "hi-en": (False, "Sanskrit-only checkpoint, so it is not run on Hindi–English audio."),
                         "sa": (True, "")},
     "tara": {"hi": (True, ""), "hi-en": (True, "Decoder language not forced for code-mixed speech."),
              "sa": (False, "Tara is a Hindi/Hinglish model.")},
@@ -166,6 +167,38 @@ _SUPPORT = {
 
 def engine_support(key: str, language: str) -> tuple[bool, str]:
     return _SUPPORT.get(key, {}).get(language, (True, ""))
+
+
+# Shown and summarized like "unsupported", but run_benchmark.py retries "not configured" results,
+# so they run once the model has been set up.
+SKIPPED_STATUSES = ("unsupported", "not configured")
+
+
+def engine_ready(key: str) -> tuple[bool, str]:
+    """Whether a model's setup is in place (checkpoint folder, reference voice, worker environment),
+    so an unconfigured model is reported as "not configured" instead of failing the run."""
+    if key in ("indicwhisper-hi", "indicwhisper-sa"):
+        variable = "INDICWHISPER_HI_MODEL" if key == "indicwhisper-hi" else "INDICWHISPER_SA_MODEL"
+        value = INDICWHISPER_HI_MODEL if key == "indicwhisper-hi" else INDICWHISPER_SA_MODEL
+        if not value and not indicwhisper.auto_download_enabled():
+            return False, (f"Not configured: set {variable} to an IndicWhisper checkpoint folder, or allow the "
+                           "automatic download (INDICWHISPER_AUTO_DOWNLOAD). See MODELS.md.")
+        if value and not Path(value).is_dir():
+            return False, f"Not configured: {variable} points to {value}, which is not a folder."
+    if key == "indicf5-tts":
+        wav, text = secret("INDICF5_REF_WAV"), secret("INDICF5_REF_TEXT")
+        if not wav or not text:
+            return False, ("Not configured: set the secrets INDICF5_REF_WAV (path to a 6–12 s WAV of one clear "
+                           "speaker) and INDICF5_REF_TEXT (its exact transcript). See MODELS.md.")
+        if not Path(wav).is_file():
+            return False, f"Not configured: INDICF5_REF_WAV points to {wav}, which does not exist."
+    backend = model_worker.BACKENDS.get(key)
+    if backend:
+        python = os.getenv(backend["env"])
+        if python and not Path(python).is_file():
+            return False, (f"Not installed: {backend['env']} points to {python}, which does not exist "
+                           "(its environment was not built; see WORKER_ENVS in the Dockerfile).")
+    return True, ""
 INPUT_LABEL = "Input speech"
 TTS_COLORS = {INPUT_LABEL: REFERENCE_COLOR} | {
     TTS_ENGINES[key]["label"]: PALETTE[index] for index, key in enumerate(TTS_ENGINES)
@@ -372,23 +405,25 @@ def load_tara(device: str = "cpu"):
     return _load_whisper_checkpoint(TARA_MODEL_ID, TARA_REVISION, device)
 
 
-def _indicwhisper_path(variable: str, value: str) -> str:
-    if not value:
-        raise RuntimeError(
-            f"IndicWhisper is not configured: download the checkpoint from github.com/AI4Bharat/vistaar, "
-            f"unzip it and set {variable} to the folder (see MODELS.md)."
-        )
-    return value
+def _indicwhisper_path(variable: str, value: str, language: str) -> str:
+    """Your own folder if the variable is set; otherwise the AI4Bharat checkpoint, downloaded on first
+    use (inside the timed load step, so latency and RTF are unaffected)."""
+    if value:
+        return value
+    if not indicwhisper.auto_download_enabled():
+        raise RuntimeError(f"IndicWhisper is not configured: set {variable} to a checkpoint folder, or remove "
+                           "INDICWHISPER_AUTO_DOWNLOAD=0 to download it automatically (see MODELS.md).")
+    return str(indicwhisper.ensure_model(language, log=lambda message: logger.info("%s", message)))
 
 
 @st.cache_resource(show_spinner=False)
 def load_indicwhisper_hi(device: str = "cpu"):
-    return _load_whisper_checkpoint(_indicwhisper_path("INDICWHISPER_HI_MODEL", INDICWHISPER_HI_MODEL), None, device)
+    return _load_whisper_checkpoint(_indicwhisper_path("INDICWHISPER_HI_MODEL", INDICWHISPER_HI_MODEL, "hi"), None, device)
 
 
 @st.cache_resource(show_spinner=False)
 def load_indicwhisper_sa(device: str = "cpu"):
-    return _load_whisper_checkpoint(_indicwhisper_path("INDICWHISPER_SA_MODEL", INDICWHISPER_SA_MODEL), None, device)
+    return _load_whisper_checkpoint(_indicwhisper_path("INDICWHISPER_SA_MODEL", INDICWHISPER_SA_MODEL, "sa"), None, device)
 
 
 def _worker_config(engine: str) -> dict:
@@ -1181,9 +1216,11 @@ def run_research(audio, sr, reference_text, options, status) -> dict:
         supported, note = engine_support(key, language)
         row = {"key": key, "label": label, "note": note, "text": "", "error": None,
                "latency": float("nan"), "rtf": float("nan"), "load_seconds": float("nan")}
-        if not supported:
-            row |= {"status": "unsupported", "error": note}
-            log.append({"Step": f"ASR · {label}", "Status": "unsupported", "Seconds": 0.0, "Detail": note})
+        ready, ready_note = engine_ready(key)
+        if not supported or not ready:
+            status, note = ("unsupported", note) if not supported else ("not configured", ready_note)
+            row |= {"status": status, "error": note, "note": note}
+            log.append({"Step": f"ASR · {label}", "Status": status, "Seconds": 0.0, "Detail": note})
             asr_rows.append(row)
             continue
         row["load_seconds"], error = load_model(key, label)
@@ -1220,9 +1257,11 @@ def run_research(audio, sr, reference_text, options, status) -> dict:
     for index, key in enumerate(options["tts"]):
         label = TTS_ENGINES[key]["label"]
         supported, note = engine_support(key, language)
-        if not supported:
-            tts_rows.append({"key": key, "label": label, "status": "unsupported", "error": note, "note": note})
-            log.append({"Step": f"TTS · {label}", "Status": "unsupported", "Seconds": 0.0, "Detail": note})
+        ready, ready_note = engine_ready(key)
+        if not supported or not ready:
+            status, note = ("unsupported", note) if not supported else ("not configured", ready_note)
+            tts_rows.append({"key": key, "label": label, "status": status, "error": note, "note": note})
+            log.append({"Step": f"TTS · {label}", "Status": status, "Seconds": 0.0, "Detail": note})
             continue
         load_seconds, error = load_model(key, label)
         result = None
@@ -1260,7 +1299,7 @@ def run_research(audio, sr, reference_text, options, status) -> dict:
         ):
             release_unless_needed(key, options["tts"][index + 1:])
 
-    judge_ok = bool(judge) and engine_support(judge, language)[0]
+    judge_ok = bool(judge) and engine_support(judge, language)[0] and engine_ready(judge)[0]
     if judge and not judge_ok:
         log.append({"Step": "Loopback", "Status": "unsupported", "Seconds": 0.0,
                     "Detail": f"{ASR_ENGINES[judge]['label']} does not support {LANGUAGES.get(language, language)}."})
@@ -1444,7 +1483,7 @@ def render_asr(result):
         for c in ("WER norm (%)", "WER raw (%)", "WER script-tol. (%)", "CER norm (%)", "Latency (s)", "RTF", "Load (s)")
     })
     for r in rows:
-        if r["status"] == "unsupported":
+        if r["status"] in SKIPPED_STATUSES:
             st.info(f"**{r['label']}** not run — {r['error']}")
         elif r["status"] != "ok":
             st.error(f"**{r['label']}** failed — {r['error']}")
@@ -1502,7 +1541,7 @@ def render_tts(result):
             model_label = f"{r['label']} · {r['voice']}" if r.get("voice") else r["label"]
             st.markdown(f"**{model_label}**")
             st.audio(media_data_uri(r["wav"], "audio/wav"), format="audio/wav")
-        elif r["status"] == "unsupported":
+        elif r["status"] in SKIPPED_STATUSES:
             st.info(f"**{r['label']}** not run — {r['error']}")
         else:
             st.error(f"**{r['label']}** failed — {r['error']}")
@@ -1838,6 +1877,10 @@ def render_research_tab():
         unsupported += [TTS_ENGINES[k]["label"] for k in tts if not engine_support(k, language)[0]]
         if unsupported:
             st.info(f"Not run for {LANGUAGES[language]}: {', '.join(unsupported)}.")
+        not_ready = [(ASR_ENGINES | TTS_ENGINES)[k]["label"] + " — " + engine_ready(k)[1]
+                     for k in asr + tts if not engine_ready(k)[0]]
+        if not_ready:
+            st.warning("These models will be skipped until they are set up:\n\n- " + "\n- ".join(not_ready))
         needs_hf = {"koyal", "indic-conformer-ctc", "indic-conformer-rnnt", "sravaani",
                     "indic-parler-tts", "indicf5-tts"}
         needs_sarvam = {"sarvam-saaras-v3", "bulbul-v3"}

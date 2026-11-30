@@ -2,8 +2,8 @@
 
 | Key | Model | Type | Varieties run | How it runs |
 |---|---|---|---|---|
-| `indicwhisper-hi` | AI4Bharat IndicWhisper, Hindi checkpoint | ASR | hi, hi-en | In the app (transformers) |
-| `indicwhisper-sa` | AI4Bharat IndicWhisper, Sanskrit checkpoint | ASR | sa | In the app (transformers) |
+| `indicwhisper-hi` | AI4Bharat IndicWhisper Hindi (`whisper-medium-hi_alldata_multigpu`) | ASR | hi, hi-en | In the app (transformers); downloaded on first use |
+| `indicwhisper-sa` | AI4Bharat IndicWhisper Sanskrit (`whisper-medium-sa_alldata_multigpu`) | ASR | sa | In the app (transformers); downloaded on first use |
 | `tara` | Trelis/tara (Whisper large-v3, Hinglish) | ASR | hi, hi-en | In the app (transformers) |
 | `qwen3-asr` | Qwen/Qwen3-ASR-1.7B | ASR | hi, hi-en | Worker (`QWEN_ASR_PYTHON`) |
 | `srota` | Surajgameramp/srota (Qwen3-ASR-0.6B, Hinglish) | ASR | hi, hi-en | Worker (`QWEN_ASR_PYTHON`) |
@@ -36,10 +36,26 @@ while pushing. To skip an environment, leave it out of the build argument:
 docker build --build-arg WORKER_ENVS="qwen parler" -t hindi-asr-tts .   # no Omnilingual
 ```
 
-On a Space, set `WORKER_ENVS` as a build variable in the Space settings. Set the secrets `HF_TOKEN`
-(Indic Parler-TTS and IndicF5 are gated), `INDICF5_REF_WAV` and `INDICF5_REF_TEXT`.
-IndicWhisper still needs its checkpoint folders: put them on the `/data` volume and set
-`INDICWHISPER_HI_MODEL` and `INDICWHISPER_SA_MODEL` to those folders.
+On a Space, set `WORKER_ENVS` as a build variable in the Space settings, and the secret `HF_TOKEN`
+(Indic Parler-TTS and IndicF5 are gated).
+
+**IndicWhisper** needs no setup. AI4Bharat publishes the checkpoints only as zip files
+(github.com/AI4Bharat/vistaar, MIT licence). On first use, `indicwhisper.py` reads the zip's table of
+contents and downloads only the Whisper-medium model's 10 files, about 1.5 GB per language. The Hindi
+zip is 4.3 GB because it also holds a whisper-large variant and training state. The files are stored
+in `/data/models/indicwhisper` when the Space has persistent storage, so they survive restarts, and
+otherwise in the user cache. To use your own folder, set `INDICWHISPER_HI_MODEL` /
+`INDICWHISPER_SA_MODEL`. To turn the download off, set `INDICWHISPER_AUTO_DOWNLOAD=0`.
+
+**IndicF5** needs one reference voice, used for every sentence:
+1. Record 6–12 s of one clear speaker reading a sentence, as a WAV file. Use someone who agreed to
+   this, not a test-set speaker.
+2. Put it on the Space's persistent storage, for example `/data/indicf5_ref.wav`. Upload it through
+   Dev Mode, or commit it to the Space repository and give its path under `/app`.
+3. In the Space settings, add the secrets `INDICF5_REF_WAV` (the file's path) and `INDICF5_REF_TEXT`
+   (exactly what is said in it).
+
+Until these are set, the app skips IndicF5 with a "not configured" note instead of failing.
 
 ## Setup (Linux GPU machine without Docker)
 
@@ -57,10 +73,8 @@ export VOICE_CLONE_PYTHON=/opt/clone-env/bin/python
 export INDICF5_REF_WAV=/data/indicf5_ref.wav      # 6–12 s clean recording, one speaker
 export INDICF5_REF_TEXT="...exact transcript of that recording..."
 
-# IndicWhisper: no official Hugging Face repo. Download the Hindi and Sanskrit checkpoints from
-# https://github.com/AI4Bharat/vistaar, unzip them, then:
-export INDICWHISPER_HI_MODEL=/models/indicwhisper/hindi
-export INDICWHISPER_SA_MODEL=/models/indicwhisper/sanskrit
+# IndicWhisper downloads itself on first use (see above). Optional: your own checkpoint folders
+# export INDICWHISPER_HI_MODEL=/models/indicwhisper/hindi
 ```
 
 ## Optional settings
